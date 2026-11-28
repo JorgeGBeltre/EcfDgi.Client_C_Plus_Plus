@@ -568,8 +568,148 @@ HttpResponsePtr reconcileUncertain(domain::EcfDocument& doc,
     return signAndSend(doc, scope, services, effectiveSigner, effectiveClient, &dto, isDefaultFallback, emisorRazonSocial);
 }
 
+bool startsWithNoCase(const std::string& s, const std::string& prefix) {
+    if (s.size() < prefix.size()) return false;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[i])) != std::tolower(static_cast<unsigned char>(prefix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool modifiesRncMandatoryVoucher(const std::string& rawRef) {
+    if (rawRef.empty()) return false;
+    std::string norm = app::normalizeNcfReference(rawRef);
+    return startsWithNoCase(rawRef, "E31") || startsWithNoCase(norm, "E31") || startsWithNoCase(norm, "B01") ||
+           startsWithNoCase(rawRef, "E41") || startsWithNoCase(norm, "E41") || startsWithNoCase(norm, "B11") ||
+           startsWithNoCase(rawRef, "E45") || startsWithNoCase(norm, "E45") || startsWithNoCase(norm, "B15");
+}
+
+bool modifiesExportVoucher(const std::string& rawRef) {
+    if (rawRef.empty()) return false;
+    std::string norm = app::normalizeNcfReference(rawRef);
+    return startsWithNoCase(rawRef, "E46") || startsWithNoCase(norm, "E46") || startsWithNoCase(norm, "B16");
+}
+
+bool modifiesGastosMenoresVoucher(const std::string& rawRef) {
+    if (rawRef.empty()) return false;
+    std::string norm = app::normalizeNcfReference(rawRef);
+    return startsWithNoCase(rawRef, "E43") || startsWithNoCase(norm, "E43") || startsWithNoCase(norm, "B13");
+}
+
+std::string extractXmlTagText(const std::string& xml, const std::string& tagName) {
+    if (xml.empty()) return "";
+    std::string openTag = "<" + tagName + ">";
+    std::string closeTag = "</" + tagName + ">";
+    size_t start = xml.find(openTag);
+    if (start == std::string::npos) return "";
+    start += openTag.size();
+    size_t end = xml.find(closeTag, start);
+    if (end == std::string::npos || end <= start) return "";
+    std::string val = xml.substr(start, end - start);
+    while (!val.empty() && std::isspace(static_cast<unsigned char>(val.front()))) val.erase(val.begin());
+    while (!val.empty() && std::isspace(static_cast<unsigned char>(val.back()))) val.pop_back();
+    return val;
+}
+
+std::optional<std::string> resolveAndValidateNoteBuyerIdentifiers(app::CanonicalDocumentDto& dto,
+                                                                  AppServices::Scope& scope,
+                                                                  const std::string& effectiveRnc,
+                                                                  const std::string& ambStr) {
+    if (dto.tipoComprobante != "E34" && dto.tipoComprobante != "E33") {
+        return std::nullopt;
+    }
+    std::string rawRef = dto.references.correctsENcf;
+    while (!rawRef.empty() && std::isspace(static_cast<unsigned char>(rawRef.front()))) rawRef.erase(rawRef.begin());
+    while (!rawRef.empty() && std::isspace(static_cast<unsigned char>(rawRef.back()))) rawRef.pop_back();
+    if (rawRef.empty() || modifiesGastosMenoresVoucher(rawRef)) {
+        return std::nullopt;
+    }
+
+    std::optional<domain::EcfDocument> modifiedDoc;
+    if (startsWithNoCase(rawRef, "E")) {
+        try {
+            auto candidate = scope.docs->getByENcf(rawRef);
+            if (candidate.has_value() &&
+                candidate->rncEmisor == effectiveRnc &&
+                (!candidate->ambiente.has_value() || *candidate->ambiente == ambStr) &&
+                candidate->state != "RejectedByDgii") {
+                modifiedDoc = candidate;
+            }
+        } catch (...) {}
+    }
+
+    std::string origXml = modifiedDoc.has_value()
+        ? modifiedDoc->signedXmlContent.value_or(modifiedDoc->xmlContent)
+        : "";
+    std::string origXmlRnc = extractXmlTagText(origXml, "RNCComprador");
+    std::string origXmlForeignId = extractXmlTagText(origXml, "IdentificadorExtranjero");
+
+    if (modifiesRncMandatoryVoucher(rawRef) || !origXmlRnc.empty()) {
+        dto.header.identificadorExtranjero = std::nullopt;
+        std::string incomingRawRnc = dto.header.rncComprador;
+        bool incomingHasAlpha = hasAlpha(incomingRawRnc);
+        std::string incomingDigits = incomingHasAlpha ? "" : cleanDigits(incomingRawRnc);
+        if (incomingDigits.length() != 9 && incomingDigits.length() != 11) {
+            std::string fallbackSource = !origXmlRnc.empty()
+                ? origXmlRnc
+                : (modifiedDoc.has_value() ? modifiedDoc->rncComprador.value_or("") : "");
+            std::string fallbackDigits = cleanDigits(fallbackSource);
+            if (fallbackDigits.length() == 9 || fallbackDigits.length() == 11) {
+                incomingDigits = fallbackDigits;
+            }
+        }
+        if (incomingDigits.length() != 9 && incomingDigits.length() != 11) {
+            return "[Rechazado] [1381] El campo RNCComprador del área Comprador de la sección Encabezado es obligatorio para " +
+                   dto.tipoComprobante + " que modifica el comprobante '" + rawRef +
+                   "'. Debe registrar un RNC (9 dígitos) o Cédula (11 dígitos) válido.";
+        }
+        dto.header.rncComprador = incomingDigits;
+        return std::nullopt;
+    }
+
+    if (modifiesExportVoucher(rawRef) || (!origXmlForeignId.empty() && origXmlRnc.empty())) {
+        dto.header.rncComprador.clear();
+        if (!origXmlForeignId.empty()) {
+            dto.header.identificadorExtranjero = origXmlForeignId;
+        } else if (!dto.header.identificadorExtranjero.has_value() || dto.header.identificadorExtranjero->empty()) {
+            dto.header.identificadorExtranjero = "EXTRANJERO";
+        }
+        return std::nullopt;
+    }
+
+    std::string rawRnc = dto.header.rncComprador;
+    bool rncHasAlpha = hasAlpha(rawRnc);
+    std::string cleanRnc = cleanDigits(rawRnc);
+    std::string rawForeign = dto.header.identificadorExtranjero.value_or("");
+    if (!rncHasAlpha && (cleanRnc.length() == 9 || cleanRnc.length() == 11) && !rawForeign.empty()) {
+        std::string foreignDigits = cleanDigits(rawForeign);
+        if (foreignDigits == cleanRnc || !hasAlpha(rawForeign)) {
+            dto.header.identificadorExtranjero = std::nullopt;
+        }
+    }
+
+    std::string normRef = app::normalizeNcfReference(rawRef);
+    bool modifiesPagosExterior = startsWithNoCase(rawRef, "E47") || startsWithNoCase(normRef, "E47") || startsWithNoCase(normRef, "B17");
+    if (!modifiesPagosExterior) {
+        auto currRes = app::resolveCanonicalCurrency(dto.currency);
+        double totalDop = std::round(dto.totals.montoTotal * currRes.exchangeRate * 100.0) / 100.0;
+        if (totalDop >= 250000.0) {
+            bool hasValidRnc = !rncHasAlpha && (cleanRnc.length() == 9 || cleanRnc.length() == 11);
+            bool hasValidForeign = (dto.header.identificadorExtranjero.has_value() && !dto.header.identificadorExtranjero->empty()) || rncHasAlpha;
+            if (!hasValidRnc && !hasValidForeign) {
+                return "[Rechazado] [1381] El campo RNCComprador (o IdentificadorExtranjero) del área Comprador de la sección Encabezado es obligatorio para " +
+                       dto.tipoComprobante + " con MontoTotal >= RD$250,000.00.";
+            }
+        }
+    }
+
+    return std::nullopt;
+}
+
 HttpResponsePtr handleExistingDocument(domain::EcfDocument& existingDoc,
-                                       const app::CanonicalDocumentDto& dto,
+                                       app::CanonicalDocumentDto& dto,
                                        const std::string& editSequence,
                                        AppServices::Scope& scope,
                                        AppServices& services,
@@ -592,6 +732,11 @@ HttpResponsePtr handleExistingDocument(domain::EcfDocument& existingDoc,
     }
 
     if (existingDoc.state == "RejectedByDgii") {
+        std::string ambStr = ambienteToString(ambiente);
+        auto buyerErr = resolveAndValidateNoteBuyerIdentifiers(dto, scope, emisorRnc, ambStr);
+        if (buyerErr.has_value()) {
+            return json(err(*buyerErr), k400BadRequest);
+        }
         auto currInfo = app::resolveCanonicalCurrency(dto.currency);
         double incomingTotalDop = std::round(dto.totals.montoTotal * currInfo.exchangeRate * 100.0) / 100.0;
         std::string prevResp = existingDoc.dgiiResponseXml.value_or("");
@@ -952,6 +1097,12 @@ void DocumentsController::submit(const HttpRequestPtr& req,
                 }
             } catch (const std::exception& ex) {
                 cb(json(err(std::string("Database query error: ") + ex.what()), k500InternalServerError));
+                return;
+            }
+
+            auto buyerRuleError = resolveAndValidateNoteBuyerIdentifiers(dto, scope, effectiveRnc, ambStr);
+            if (buyerRuleError.has_value()) {
+                cb(json(err(*buyerRuleError), k400BadRequest));
                 return;
             }
 

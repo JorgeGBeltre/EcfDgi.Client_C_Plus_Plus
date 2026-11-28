@@ -699,18 +699,46 @@ std::string buildXmlFromCanonical(const CanonicalDocumentDto& dto,
                 ss << "      <IdentificadorExtranjero>EXTRANJERO</IdentificadorExtranjero>\n";
             }
         } else {
-            if (!explicitForeignId.empty() && (tipoEcf == "32" || tipoEcf == "33" || tipoEcf == "34" || tipoEcf == "44")) {
+            bool modifiesRncMandatory =
+                startsWithIgnoreCase(rawRefEncf, "E31") ||
+                startsWithIgnoreCase(normalizedRefEncf, "E31") ||
+                startsWithIgnoreCase(normalizedRefEncf, "B01") ||
+                startsWithIgnoreCase(rawRefEncf, "E41") ||
+                startsWithIgnoreCase(normalizedRefEncf, "E41") ||
+                startsWithIgnoreCase(normalizedRefEncf, "B11") ||
+                startsWithIgnoreCase(rawRefEncf, "E45") ||
+                startsWithIgnoreCase(normalizedRefEncf, "E45") ||
+                startsWithIgnoreCase(normalizedRefEncf, "B15");
+            bool requiresDomesticRnc = (tipoEcf == "31" || tipoEcf == "41" || tipoEcf == "45") ||
+                                       ((tipoEcf == "33" || tipoEcf == "34") && modifiesRncMandatory);
+            std::string rawRnc = trimCopy(dto.header.rncComprador);
+            std::string cleanRnc = cleanDigits(rawRnc);
+            bool rncHasAlpha = hasAlpha(rawRnc);
+            std::string foreignDigits = cleanDigits(explicitForeignId);
+            bool foreignDuplicatesDomesticRnc =
+                !rncHasAlpha &&
+                (cleanRnc.length() == 9 || cleanRnc.length() == 11) &&
+                !explicitForeignId.empty() &&
+                (foreignDigits == cleanRnc || !hasAlpha(explicitForeignId));
+
+            if (requiresDomesticRnc) {
+                std::string effectiveDomesticRnc =
+                    (!rncHasAlpha && (cleanRnc.length() == 9 || cleanRnc.length() == 11))
+                        ? cleanRnc
+                        : ((foreignDigits.length() == 9 || foreignDigits.length() == 11) ? foreignDigits : cleanRnc);
+                if (!effectiveDomesticRnc.empty()) {
+                    ss << "      <RNCComprador>" << effectiveDomesticRnc << "</RNCComprador>\n";
+                }
+            } else if (!explicitForeignId.empty() && !foreignDuplicatesDomesticRnc &&
+                       (tipoEcf == "32" || tipoEcf == "33" || tipoEcf == "34" || tipoEcf == "44")) {
                 std::string foreignId = truncateUtf8(explicitForeignId, 20);
                 ss << "      <IdentificadorExtranjero>" << escapeXml(foreignId) << "</IdentificadorExtranjero>\n";
-            } else if (!dto.header.rncComprador.empty()) {
-                if (hasAlpha(dto.header.rncComprador) && (tipoEcf == "32" || tipoEcf == "33" || tipoEcf == "34" || tipoEcf == "44")) {
-                    std::string foreignId = truncateUtf8(dto.header.rncComprador, 20);
+            } else if (!rawRnc.empty()) {
+                if (rncHasAlpha && (tipoEcf == "32" || tipoEcf == "33" || tipoEcf == "34" || tipoEcf == "44")) {
+                    std::string foreignId = truncateUtf8(rawRnc, 20);
                     ss << "      <IdentificadorExtranjero>" << escapeXml(foreignId) << "</IdentificadorExtranjero>\n";
-                } else {
-                    std::string clean = cleanDigits(dto.header.rncComprador);
-                    if (clean.length() == 9 || clean.length() == 11 || tipoEcf == "31" || tipoEcf == "41" || tipoEcf == "45") {
-                        ss << "      <RNCComprador>" << clean << "</RNCComprador>\n";
-                    }
+                } else if (cleanRnc.length() == 9 || cleanRnc.length() == 11 || tipoEcf == "31" || tipoEcf == "41" || tipoEcf == "45") {
+                    ss << "      <RNCComprador>" << cleanRnc << "</RNCComprador>\n";
                 }
             } else if ((tipoEcf == "33" || tipoEcf == "34") &&
                        (startsWithIgnoreCase(rawRefEncf, "E46") ||

@@ -547,6 +547,28 @@ int main() {
               "Foreign-currency RFCE emits DOP MontoTotal (7080.00), not USD (118.00)");
     }
 
+    {
+        app::CanonicalDocumentDto dtoNote;
+        dtoNote.tipoComprobante = "E34";
+        dtoNote.header.fechaEmision = "2026-11-17";
+        dtoNote.header.rncComprador = "04400008621";
+        dtoNote.header.identificadorExtranjero = "04400008621";
+        dtoNote.header.razonSocialComprador = "COMERCIAL EJEMPLO SRL";
+        dtoNote.references.correctsENcf = "E310000000139";
+        dtoNote.references.codigoModificacion = 3;
+        dtoNote.references.fechaNcfModificado = "2026-11-10";
+        dtoNote.totals.montoSubtotal = 1000.0;
+        dtoNote.totals.montoGravadoTotal = 1000.0;
+        dtoNote.totals.montoItbis = 180.0;
+        dtoNote.totals.montoTotal = 1180.0;
+
+        std::string xmlNote = app::buildXmlFromCanonical(dtoNote, "E340000000824", "101000001", "EMPRESA DEMO SRL");
+        CHECK(xmlNote.find("<RNCComprador>04400008621</RNCComprador>") != std::string::npos,
+              "Rule 1381: E34 modifying E31 emits <RNCComprador> even when IdentificadorExtranjero was duplicated");
+        CHECK(xmlNote.find("<IdentificadorExtranjero>") == std::string::npos,
+              "Rule 1381: E34 modifying E31 suppresses duplicated <IdentificadorExtranjero>");
+    }
+
     std::printf("\nTotal failures: %d\n", failures);
     return failures > 0 ? 1 : 0;
 }
