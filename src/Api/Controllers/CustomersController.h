@@ -8,13 +8,13 @@ class CustomersController : public drogon::HttpController<CustomersController> {
 public:
     METHOD_LIST_BEGIN
     ADD_METHOD_TO(CustomersController::getAll, "/api/customers", drogon::Get,
-                  "ecf::api::JwtAuthFilter");
+                  "ecf::api::UserOrWorkerFilter");
     ADD_METHOD_TO(CustomersController::getById, "/api/customers/{id}", drogon::Get,
-                  "ecf::api::JwtAuthFilter");
+                  "ecf::api::UserOrWorkerFilter");
     ADD_METHOD_TO(CustomersController::create, "/api/customers", drogon::Post,
-                  "ecf::api::JwtAuthFilter");
+                  "ecf::api::UserOrWorkerFilter");
     ADD_METHOD_TO(CustomersController::update, "/api/customers/{id}", drogon::Put,
-                  "ecf::api::JwtAuthFilter");
+                  "ecf::api::UserOrWorkerFilter");
     ADD_METHOD_TO(CustomersController::remove, "/api/customers/{id}", drogon::Delete,
                   "ecf::api::JwtAuthFilter", "ecf::api::AdminRoleFilter");
     METHOD_LIST_END

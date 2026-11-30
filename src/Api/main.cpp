@@ -97,7 +97,8 @@ int main() {
                         scope.uow,
                         services.ecfClient(),
                         services.statusPollingOptions(),
-                        services.tenantSignerResolver()
+                        services.tenantSignerResolver(),
+                        services.cacheService()
                     );
                     int processed = reconciler.reconcile();
                     if (processed > 0) {
@@ -248,6 +249,13 @@ int main() {
         "responses": { "200": { "description": "Status response" } }
       }
     },
+    "/api/ecf/services-status": {
+      "get": {
+        "summary": "Query live DGII electronic invoicing service status and latency",
+        "security": [{ "BearerAuth": [] }],
+        "responses": { "200": { "description": "DGII service health and latency" } }
+      }
+    },
     "/api/customers": {
       "get": {
         "summary": "List customers",
@@ -275,12 +283,6 @@ int main() {
         "summary": "Delete customer",
         "security": [{ "BearerAuth": [] }],
         "responses": { "204": { "description": "Customer deleted" } }
-      }
-    },
-    "/api/auth/register": {
-      "post": {
-        "summary": "Register a new user",
-        "responses": { "200": { "description": "User registered" } }
       }
     },
     "/api/auth/login": {
@@ -381,6 +383,7 @@ int main() {
     spdlog::info("Listening on {}:{}", config.serverHost, config.serverPort);
 
     app()
+        .setClientMaxBodySize(10 * 1024 * 1024)
         .addListener(config.serverHost, static_cast<uint16_t>(config.serverPort))
         .setThreadNum(static_cast<size_t>(threads > 0 ? threads : 1))
         .run();

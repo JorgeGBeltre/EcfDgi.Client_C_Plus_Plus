@@ -1,6 +1,7 @@
 #include "Api/Controllers/EmisorReceptorController.h"
 
 #include <chrono>
+#include <cmath>
 #include <ctime>
 #include <iomanip>
 #include <sstream>
@@ -10,17 +11,16 @@
 #include <algorithm>
 #include <cctype>
 
+#include <jwt-cpp/jwt.h>
 #include <libxml/parser.h>
 #include <libxml/xpath.h>
 #include <libxml/xpathInternals.h>
 #include <drogon/MultiPart.h>
 #include <spdlog/spdlog.h>
 
-#include <openssl/bio.h>
-#include <openssl/evp.h>
-#include <openssl/x509.h>
-
 #include "Api/AppServices.h"
+#include "Infrastructure/Security/CanonicalRequestHelper.h"
+#include "Infrastructure/Security/EcfXmlSigner.h"
 #include "Shared/Common/Sys.h"
 
 using namespace drogon;
@@ -28,6 +28,10 @@ using namespace drogon;
 namespace ecf::api {
 
 namespace {
+
+constexpr size_t kMaxSeedXmlBytes = 512 * 1024;
+constexpr size_t kMaxEcfXmlBytes = 2 * 1024 * 1024;
+constexpr size_t kMaxTrackedEntries = 10000;
 
 struct IssuedSeedInfo {
     std::chrono::system_clock::time_point expiresAt;
@@ -53,6 +57,13 @@ void pruneExpiredSeeds() {
             ++it;
         }
     }
+    while (g_issuedSeeds.size() >= kMaxTrackedEntries) {
+        auto oldest = std::min_element(
+            g_issuedSeeds.begin(), g_issuedSeeds.end(),
+            [](const auto& a, const auto& b) { return a.second.expiresAt < b.second.expiresAt; });
+        if (oldest == g_issuedSeeds.end()) break;
+        g_issuedSeeds.erase(oldest);
+    }
 }
 
 void pruneExpiredTokens() {
@@ -64,88 +75,106 @@ void pruneExpiredTokens() {
             ++it;
         }
     }
+    while (g_activeTokens.size() >= kMaxTrackedEntries) {
+        auto oldest = std::min_element(
+            g_activeTokens.begin(), g_activeTokens.end(),
+            [](const auto& a, const auto& b) { return a.second.expiresAt < b.second.expiresAt; });
+        if (oldest == g_activeTokens.end()) break;
+        g_activeTokens.erase(oldest);
+    }
 }
 
 bool isAuthorizedB2B(const HttpRequestPtr& req, std::string* outSubject = nullptr) {
     std::string auth = req->getHeader("Authorization");
+    bool hadBearerPrefix = false;
     std::string token;
     if (auth.rfind("Bearer ", 0) == 0 || auth.rfind("bearer ", 0) == 0) {
         token = auth.substr(7);
+        hadBearerPrefix = true;
     } else {
         token = req->getHeader("token");
     }
     while (!token.empty() && std::isspace(static_cast<unsigned char>(token.front()))) token.erase(token.begin());
     while (!token.empty() && std::isspace(static_cast<unsigned char>(token.back()))) token.pop_back();
 
-    if (token.empty()) return false;
+    if (!token.empty()) {
+        {
+            std::lock_guard<std::mutex> lock(g_tokenMutex);
+            auto it = g_activeTokens.find(token);
+            if (it != g_activeTokens.end()) {
+                if (std::chrono::system_clock::now() > it->second.expiresAt) {
+                    g_activeTokens.erase(it);
+                } else {
+                    if (outSubject) {
+                        *outSubject = it->second.certSubject;
+                    }
+                    return true;
+                }
+            }
+        }
 
-    std::lock_guard<std::mutex> lock(g_tokenMutex);
-    auto it = g_activeTokens.find(token);
-    if (it == g_activeTokens.end()) return false;
-    if (std::chrono::system_clock::now() > it->second.expiresAt) {
-        g_activeTokens.erase(it);
-        return false;
-    }
-    if (outSubject) {
-        *outSubject = it->second.certSubject;
-    }
-    return true;
-}
-
-bool validateX509Certificate(const std::string& certBase64, std::string& subjectOut, std::string& errorMsg) {
-    std::string cleanB64;
-    cleanB64.reserve(certBase64.size());
-    for (char c : certBase64) {
-        if (!std::isspace(static_cast<unsigned char>(c))) {
-            cleanB64.push_back(c);
+        if (hadBearerPrefix && token.find('.') != std::string::npos) {
+            try {
+                const auto& jwtCfg = AppServices::instance().config().jwt;
+                if (!jwtCfg.secret.empty()) {
+                    auto decoded = jwt::decode(token);
+                    auto verifier = jwt::verify()
+                                        .allow_algorithm(jwt::algorithm::hs256{jwtCfg.secret})
+                                        .with_issuer(jwtCfg.issuer)
+                                        .with_audience(jwtCfg.audience);
+                    verifier.verify(decoded);
+                    if (outSubject) {
+                        std::string uname = decoded.has_payload_claim("name")
+                                                ? decoded.get_payload_claim("name").as_string()
+                                                : std::string("jwt-user");
+                        *outSubject = "JWT:" + uname;
+                    }
+                    return true;
+                }
+            } catch (...) {
+            }
         }
     }
-    if (cleanB64.empty()) {
-        errorMsg = "El certificado X.509 está vacío.";
-        return false;
+
+    const std::string& keyId = req->getHeader("x-worker-key-id");
+    const std::string& timestampStr = req->getHeader("x-request-timestamp");
+    const std::string& nonce = req->getHeader("x-request-nonce");
+    const std::string& signature = req->getHeader("x-request-signature");
+
+    if (!keyId.empty() && !timestampStr.empty() && !nonce.empty() && !signature.empty()) {
+        try {
+            long long clientTs = std::stoll(timestampStr);
+            long long serverTs = std::chrono::duration_cast<std::chrono::seconds>(
+                                     std::chrono::system_clock::now().time_since_epoch())
+                                     .count();
+            if (std::abs(serverTs - clientTs) <= 300) {
+                const auto& config = AppServices::instance().config();
+                if (!config.workerKeyId.empty() && !config.workerSecretKey.empty() &&
+                    keyId == config.workerKeyId) {
+                    std::string body(req->bodyData(), req->bodyLength());
+                    std::string pathAndQuery = req->path();
+                    if (!req->query().empty()) {
+                        pathAndQuery += "?" + req->query();
+                    }
+                    std::string canonicalString = infra::CanonicalRequestHelper::buildCanonicalString(
+                        req->methodString(), pathAndQuery, timestampStr, nonce, body);
+                    std::string computedSignature = infra::CanonicalRequestHelper::computeHmacSha256(
+                        config.workerSecretKey, canonicalString);
+                    auto nonceCache = AppServices::instance().nonceCache();
+                    if (infra::CanonicalRequestHelper::safeCompare(computedSignature, signature) &&
+                        nonceCache && nonceCache->tryAddNonce(keyId, nonce, 300.0)) {
+                        if (outSubject) {
+                            *outSubject = "Worker:" + keyId;
+                        }
+                        return true;
+                    }
+                }
+            }
+        } catch (...) {
+        }
     }
 
-    BIO* b64 = BIO_new(BIO_f_base64());
-    if (!b64) {
-        errorMsg = "Error al inicializar decodificador Base64.";
-        return false;
-    }
-    BIO_set_flags(b64, BIO_FLAGS_BASE64_NO_NL);
-    BIO* mem = BIO_new_mem_buf(cleanB64.data(), static_cast<int>(cleanB64.size()));
-    if (!mem) {
-        BIO_free(b64);
-        errorMsg = "Error al asignar buffer de memoria para el certificado.";
-        return false;
-    }
-    BIO* bio = BIO_push(b64, mem);
-
-    X509* cert = d2i_X509_bio(bio, nullptr);
-    BIO_free_all(bio);
-
-    if (!cert) {
-        errorMsg = "El certificado X.509 no pudo ser decodificado o tiene formato inválido.";
-        return false;
-    }
-
-    char subjBuf[512] = {0};
-    if (X509_NAME_oneline(X509_get_subject_name(cert), subjBuf, sizeof(subjBuf))) {
-        subjectOut = subjBuf;
-    }
-
-    int notBeforeCmp = X509_cmp_current_time(X509_get0_notBefore(cert));
-    int notAfterCmp = X509_cmp_current_time(X509_get0_notAfter(cert));
-    X509_free(cert);
-
-    if (notBeforeCmp > 0) {
-        errorMsg = "El certificado digital provisto aún no ha entrado en vigencia.";
-        return false;
-    }
-    if (notAfterCmp < 0) {
-        errorMsg = "El certificado digital provisto ha expirado.";
-        return false;
-    }
-
-    return true;
+    return false;
 }
 
 std::string extractXmlContent(const HttpRequestPtr& req) {
@@ -258,6 +287,14 @@ void EmisorReceptorController::recepcioneCF(const HttpRequestPtr& req,
         return;
     }
 
+    if (req->bodyLength() > kMaxEcfXmlBytes + 65536) {
+        auto resp = HttpResponse::newHttpResponse();
+        resp->setStatusCode(k400BadRequest);
+        resp->setBody("El tamaño de la carga XML excede el límite máximo permitido (2 MB).");
+        callback(resp);
+        return;
+    }
+
     std::string xmlContent = extractXmlContent(req);
     if (xmlContent.empty()) {
         auto resp = HttpResponse::newHttpResponse();
@@ -267,7 +304,25 @@ void EmisorReceptorController::recepcioneCF(const HttpRequestPtr& req,
         return;
     }
 
-    xmlDocPtr doc = xmlReadMemory(xmlContent.c_str(), static_cast<int>(xmlContent.size()), "ecf.xml", nullptr, XML_PARSE_NOBLANKS | XML_PARSE_NONET);
+    if (xmlContent.size() > kMaxEcfXmlBytes) {
+        auto resp = HttpResponse::newHttpResponse();
+        resp->setStatusCode(k400BadRequest);
+        resp->setBody("El tamaño del XML de e-CF excede el límite máximo permitido (2 MB).");
+        callback(resp);
+        return;
+    }
+
+    std::string senderSubject;
+    std::string sigErr;
+    if (!infra::EcfXmlSigner::verifyEnvelopedXmlSignature(xmlContent, {"ECF"}, senderSubject, sigErr)) {
+        auto resp = HttpResponse::newHttpResponse();
+        resp->setStatusCode(k400BadRequest);
+        resp->setBody("Firma digital XMLDSig inválida en e-CF recibido: " + sigErr);
+        callback(resp);
+        return;
+    }
+
+    xmlDocPtr doc = xmlReadMemory(xmlContent.c_str(), static_cast<int>(xmlContent.size()), "ecf.xml", nullptr, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
     if (!doc) {
         auto resp = HttpResponse::newHttpResponse();
         resp->setStatusCode(k400BadRequest);
@@ -361,6 +416,14 @@ void EmisorReceptorController::aprobacionComercial(const HttpRequestPtr& req,
         return;
     }
 
+    if (req->bodyLength() > kMaxEcfXmlBytes + 65536) {
+        auto resp = HttpResponse::newHttpResponse();
+        resp->setStatusCode(k400BadRequest);
+        resp->setBody("El tamaño de la carga XML excede el límite máximo permitido (2 MB).");
+        callback(resp);
+        return;
+    }
+
     std::string xmlContent = extractXmlContent(req);
     if (xmlContent.empty()) {
         auto resp = HttpResponse::newHttpResponse();
@@ -370,7 +433,26 @@ void EmisorReceptorController::aprobacionComercial(const HttpRequestPtr& req,
         return;
     }
 
-    xmlDocPtr doc = xmlReadMemory(xmlContent.c_str(), static_cast<int>(xmlContent.size()), "aprobacion.xml", nullptr, XML_PARSE_NOBLANKS | XML_PARSE_NONET);
+    if (xmlContent.size() > kMaxEcfXmlBytes) {
+        auto resp = HttpResponse::newHttpResponse();
+        resp->setStatusCode(k400BadRequest);
+        resp->setBody("El tamaño del XML de aprobación comercial excede el límite máximo permitido (2 MB).");
+        callback(resp);
+        return;
+    }
+
+    std::string signerSubject;
+    std::string sigErr;
+    if (!infra::EcfXmlSigner::verifyEnvelopedXmlSignature(
+            xmlContent, {"ACECF", "AprobacionComercial"}, signerSubject, sigErr)) {
+        auto resp = HttpResponse::newHttpResponse();
+        resp->setStatusCode(k400BadRequest);
+        resp->setBody("Firma digital XMLDSig inválida en aprobación comercial: " + sigErr);
+        callback(resp);
+        return;
+    }
+
+    xmlDocPtr doc = xmlReadMemory(xmlContent.c_str(), static_cast<int>(xmlContent.size()), "aprobacion.xml", nullptr, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
     if (!doc) {
         auto resp = HttpResponse::newHttpResponse();
         resp->setStatusCode(k400BadRequest);
@@ -380,7 +462,6 @@ void EmisorReceptorController::aprobacionComercial(const HttpRequestPtr& req,
     }
 
     xmlXPathContextPtr xpathCtx = xmlXPathNewContext(doc);
-    xmlXPathRegisterNs(xpathCtx, reinterpret_cast<const xmlChar*>("ds"), reinterpret_cast<const xmlChar*>("http://www.w3.org/2000/09/xmldsig#"));
     std::string rncEmisor = xpathValue(xpathCtx, "//*[local-name()='RNCEmisor']");
     std::string rncComprador = xpathValue(xpathCtx, "//*[local-name()='RNCComprador']");
     std::string encf = xpathValue(xpathCtx, "//*[local-name()='eNCF']");
@@ -388,8 +469,6 @@ void EmisorReceptorController::aprobacionComercial(const HttpRequestPtr& req,
     if (estado.empty()) {
         estado = xpathValue(xpathCtx, "//*[local-name()='EstadoAprobacion']");
     }
-    std::string sigValue = xpathValue(xpathCtx, "//ds:SignatureValue");
-    std::string motivoRechazo = xpathValue(xpathCtx, "//*[local-name()='DetalleMotivoRechazo']");
     xmlXPathFreeContext(xpathCtx);
     xmlFreeDoc(doc);
 
@@ -397,14 +476,6 @@ void EmisorReceptorController::aprobacionComercial(const HttpRequestPtr& req,
         auto resp = HttpResponse::newHttpResponse();
         resp->setStatusCode(k400BadRequest);
         resp->setBody("El XML de aprobación comercial no contiene las etiquetas obligatorias (RNCEmisor, RNCComprador, eNCF, Estado).");
-        callback(resp);
-        return;
-    }
-
-    if (sigValue.empty()) {
-        auto resp = HttpResponse::newHttpResponse();
-        resp->setStatusCode(k400BadRequest);
-        resp->setBody("El XML de aprobación comercial no contiene una firma digital válida (ds:SignatureValue).");
         callback(resp);
         return;
     }
@@ -485,6 +556,14 @@ void EmisorReceptorController::getSemilla(const HttpRequestPtr&,
 
 void EmisorReceptorController::validarSemilla(const HttpRequestPtr& req,
                                              std::function<void(const HttpResponsePtr&)>&& callback) {
+    if (req->bodyLength() > kMaxSeedXmlBytes + 65536) {
+        auto resp = HttpResponse::newHttpResponse();
+        resp->setStatusCode(k400BadRequest);
+        resp->setBody("El tamaño de la carga XML de semilla excede el límite permitido (512 KB).");
+        callback(resp);
+        return;
+    }
+
     std::string xmlContent = extractXmlContent(req);
     if (xmlContent.empty()) {
         auto resp = HttpResponse::newHttpResponse();
@@ -494,7 +573,26 @@ void EmisorReceptorController::validarSemilla(const HttpRequestPtr& req,
         return;
     }
 
-    xmlDocPtr doc = xmlReadMemory(xmlContent.c_str(), static_cast<int>(xmlContent.size()), "semilla.xml", nullptr, XML_PARSE_NOBLANKS | XML_PARSE_NONET);
+    if (xmlContent.size() > kMaxSeedXmlBytes) {
+        auto resp = HttpResponse::newHttpResponse();
+        resp->setStatusCode(k400BadRequest);
+        resp->setBody("El tamaño del XML de semilla excede el límite permitido (512 KB).");
+        callback(resp);
+        return;
+    }
+
+    std::string subject;
+    std::string sigErr;
+    if (!infra::EcfXmlSigner::verifyEnvelopedXmlSignature(
+            xmlContent, {"SemillaModel"}, subject, sigErr)) {
+        auto resp = HttpResponse::newHttpResponse();
+        resp->setStatusCode(k400BadRequest);
+        resp->setBody("Error de validación de firma digital en semilla: " + sigErr);
+        callback(resp);
+        return;
+    }
+
+    xmlDocPtr doc = xmlReadMemory(xmlContent.c_str(), static_cast<int>(xmlContent.size()), "semilla.xml", nullptr, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
     if (!doc) {
         auto resp = HttpResponse::newHttpResponse();
         resp->setStatusCode(k400BadRequest);
@@ -504,17 +602,14 @@ void EmisorReceptorController::validarSemilla(const HttpRequestPtr& req,
     }
 
     xmlXPathContextPtr xpathCtx = xmlXPathNewContext(doc);
-    xmlXPathRegisterNs(xpathCtx, reinterpret_cast<const xmlChar*>("ds"), reinterpret_cast<const xmlChar*>("http://www.w3.org/2000/09/xmldsig#"));
-    std::string sigValue = xpathValue(xpathCtx, "//ds:SignatureValue");
-    std::string certValue = xpathValue(xpathCtx, "//ds:X509Certificate");
     std::string valor = xpathValue(xpathCtx, "//*[local-name()='valor']");
     xmlXPathFreeContext(xpathCtx);
     xmlFreeDoc(doc);
 
-    if (sigValue.empty() || certValue.empty() || valor.empty()) {
+    if (valor.empty()) {
         auto resp = HttpResponse::newHttpResponse();
         resp->setStatusCode(k400BadRequest);
-        resp->setBody("La semilla provista no contiene una firma digital válida (ds:SignatureValue), certificado X.509 o valor de semilla.");
+        resp->setBody("La semilla provista no contiene el elemento valor.");
         callback(resp);
         return;
     }
@@ -531,16 +626,6 @@ void EmisorReceptorController::validarSemilla(const HttpRequestPtr& req,
             return;
         }
         g_issuedSeeds.erase(it);
-    }
-
-    std::string subject;
-    std::string certErr;
-    if (!validateX509Certificate(certValue, subject, certErr)) {
-        auto resp = HttpResponse::newHttpResponse();
-        resp->setStatusCode(k400BadRequest);
-        resp->setBody("Error de validación de certificado digital X.509: " + certErr);
-        callback(resp);
-        return;
     }
 
     std::string token = stripHyphens(sys::newUuid());

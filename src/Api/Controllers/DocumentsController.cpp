@@ -163,6 +163,16 @@ std::shared_ptr<domain::IEcfXmlSigner> resolveSigner(
                                     ++it;
                                 }
                             }
+                            if (pkcs12Cache.size() >= 128) {
+                                auto oldest = std::min_element(
+                                    pkcs12Cache.begin(), pkcs12Cache.end(),
+                                    [](const auto& a, const auto& b) {
+                                        return a.second.expiresAt < b.second.expiresAt;
+                                    });
+                                if (oldest != pkcs12Cache.end()) {
+                                    pkcs12Cache.erase(oldest);
+                                }
+                            }
                         }
                         if (pkcs12Cache.size() < 128) {
                             pkcs12Cache[fpKey] = CachedSignerEntry{

@@ -101,12 +101,22 @@ AppConfig AppConfig::load(const std::string& path) {
     if (const char* envJwt = std::getenv("JwtSettings__Secret")) cfg.jwt.secret = envJwt;
     else if (const char* envJwt2 = std::getenv("JWT_SECRET")) cfg.jwt.secret = envJwt2;
 
+    const char* aspEnv = std::getenv("ASPNETCORE_ENVIRONMENT");
+    if (!aspEnv) aspEnv = std::getenv("DOTNET_ENVIRONMENT");
+    const bool isProductionHost = (aspEnv != nullptr && std::string(aspEnv) == "Production");
+    static const std::string kDevFallbackSecret =
+        "e_CF_Dominican_Tax_Authority_Secure_JWT_Secret_Token_2026_Key_Length_Minimum_32_Bytes!";
+    static const std::string kTestFallbackSecret =
+        "DefaultSecretKeyForTesting_MustBeAtLeast32Bytes!";
+
     if (cfg.jwt.secret.empty()) {
-        const char* aspEnv = std::getenv("ASPNETCORE_ENVIRONMENT");
-        if (aspEnv && std::string(aspEnv) == "Production") {
+        if (isProductionHost) {
             throw std::runtime_error("Seguridad: JwtSettings:Secret es obligatorio y no puede estar vacío en ambiente de producción.");
         }
-        cfg.jwt.secret = "e_CF_Dominican_Tax_Authority_Secure_JWT_Secret_Token_2026_Key_Length_Minimum_32_Bytes!";
+        cfg.jwt.secret = kDevFallbackSecret;
+    } else if (isProductionHost &&
+               (cfg.jwt.secret == kDevFallbackSecret || cfg.jwt.secret == kTestFallbackSecret)) {
+        throw std::runtime_error("Seguridad: JwtSettings:Secret no puede utilizar secretos por defecto de desarrollo en ambiente de producción.");
     }
 
     if (const char* envCert = std::getenv("CERT_ENCRYPTION_KEY")) cfg.certEncryptionKey = envCert;

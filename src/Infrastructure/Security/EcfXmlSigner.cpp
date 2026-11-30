@@ -467,4 +467,261 @@ std::string EcfXmlSigner::extractSignatureValue(const std::string& signedXml) {
     return value.substr(a, b - a + 1);
 }
 
+bool EcfXmlSigner::verifyEnvelopedXmlSignature(
+    const std::string& xmlContent,
+    const std::vector<std::string>& allowedRootNames,
+    std::string& outSubject,
+    std::string& outError) {
+    outSubject.clear();
+    outError.clear();
+
+    if (xmlContent.empty()) {
+        outError = "El contenido XML está vacío.";
+        return false;
+    }
+
+    std::string upperProbe = xmlContent.substr(0, std::min<size_t>(xmlContent.size(), 4096));
+    std::transform(upperProbe.begin(), upperProbe.end(), upperProbe.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    if (upperProbe.find("<!DOCTYPE") != std::string::npos ||
+        upperProbe.find("<!ENTITY") != std::string::npos) {
+        outError = "Declaraciones DTD/ENTITY no permitidas en documentos XML.";
+        return false;
+    }
+
+    try {
+        ensureXmlSecInit();
+    } catch (const std::exception& ex) {
+        outError = ex.what();
+        return false;
+    }
+
+    xmlDocPtr doc = xmlReadMemory(
+        xmlContent.c_str(),
+        static_cast<int>(xmlContent.size()),
+        "verify.xml",
+        nullptr,
+        XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+    if (!doc) {
+        outError = "El documento XML está malformado.";
+        return false;
+    }
+
+    xmlNodePtr root = xmlDocGetRootElement(doc);
+    if (!root || !root->name) {
+        xmlFreeDoc(doc);
+        outError = "El documento XML no posee elemento raíz.";
+        return false;
+    }
+
+    std::string rootName(reinterpret_cast<const char*>(root->name));
+    if (!allowedRootNames.empty() &&
+        std::find(allowedRootNames.begin(), allowedRootNames.end(), rootName) == allowedRootNames.end()) {
+        xmlFreeDoc(doc);
+        outError = "Elemento raíz XML inesperado: " + rootName;
+        return false;
+    }
+
+    xmlXPathContextPtr xpathCtx = xmlXPathNewContext(doc);
+    if (!xpathCtx) {
+        xmlFreeDoc(doc);
+        outError = "No se pudo inicializar el contexto XPath.";
+        return false;
+    }
+    xmlXPathRegisterNs(xpathCtx,
+                       reinterpret_cast<const xmlChar*>("ds"),
+                       reinterpret_cast<const xmlChar*>("http://www.w3.org/2000/09/xmldsig#"));
+
+    xmlXPathObjectPtr sigObj = xmlXPathEvalExpression(
+        reinterpret_cast<const xmlChar*>("//ds:Signature"), xpathCtx);
+    if (!sigObj || !sigObj->nodesetval || sigObj->nodesetval->nodeNr != 1) {
+        if (sigObj) xmlXPathFreeObject(sigObj);
+        xmlXPathFreeContext(xpathCtx);
+        xmlFreeDoc(doc);
+        outError = "El documento debe contener exactamente un nodo ds:Signature.";
+        return false;
+    }
+
+    xmlNodePtr sigNode = sigObj->nodesetval->nodeTab[0];
+    xmlXPathFreeObject(sigObj);
+
+    if (!sigNode || sigNode->parent != root) {
+        xmlXPathFreeContext(xpathCtx);
+        xmlFreeDoc(doc);
+        outError = "El nodo ds:Signature debe ser hijo directo del elemento raíz.";
+        return false;
+    }
+
+    xpathCtx->node = sigNode;
+    xmlXPathObjectPtr refObj = xmlXPathEvalExpression(
+        reinterpret_cast<const xmlChar*>("./ds:SignedInfo/ds:Reference"),
+        xpathCtx);
+    if (!refObj || !refObj->nodesetval || refObj->nodesetval->nodeNr != 1) {
+        if (refObj) xmlXPathFreeObject(refObj);
+        xmlXPathFreeContext(xpathCtx);
+        xmlFreeDoc(doc);
+        outError = "La firma XMLDSig debe contener exactamente un ds:Reference.";
+        return false;
+    }
+
+    xmlNodePtr refNode = refObj->nodesetval->nodeTab[0];
+    xmlXPathFreeObject(refObj);
+
+    xmlChar* uriProp = xmlGetProp(refNode, reinterpret_cast<const xmlChar*>("URI"));
+    std::string uriVal;
+    if (uriProp) {
+        uriVal = reinterpret_cast<const char*>(uriProp);
+        xmlFree(uriProp);
+    }
+    if (!uriVal.empty()) {
+        xmlXPathFreeContext(xpathCtx);
+        xmlFreeDoc(doc);
+        outError = "El atributo URI de ds:Reference debe ser vacío para cubrir todo el documento.";
+        return false;
+    }
+
+    xpathCtx->node = refNode;
+    xmlXPathObjectPtr trObj = xmlXPathEvalExpression(
+        reinterpret_cast<const xmlChar*>("./ds:Transforms/ds:Transform"),
+        xpathCtx);
+    bool hasEnvelopedTransform = false;
+    if (trObj && trObj->nodesetval) {
+        for (int i = 0; i < trObj->nodesetval->nodeNr; ++i) {
+            xmlNodePtr trNode = trObj->nodesetval->nodeTab[i];
+            xmlChar* alg = xmlGetProp(trNode, reinterpret_cast<const xmlChar*>("Algorithm"));
+            if (alg) {
+                std::string algStr(reinterpret_cast<const char*>(alg));
+                xmlFree(alg);
+                if (algStr == "http://www.w3.org/2000/09/xmldsig#enveloped-signature") {
+                    hasEnvelopedTransform = true;
+                }
+            }
+        }
+    }
+    if (trObj) xmlXPathFreeObject(trObj);
+
+    if (!hasEnvelopedTransform) {
+        xmlXPathFreeContext(xpathCtx);
+        xmlFreeDoc(doc);
+        outError = "La firma XMLDSig debe incluir la transformación enveloped-signature.";
+        return false;
+    }
+
+    xpathCtx->node = sigNode;
+    xmlXPathObjectPtr certObj = xmlXPathEvalExpression(
+        reinterpret_cast<const xmlChar*>("./ds:KeyInfo/ds:X509Data/ds:X509Certificate"),
+        xpathCtx);
+    std::string certB64Raw;
+    if (certObj && certObj->nodesetval && certObj->nodesetval->nodeNr == 1) {
+        xmlChar* content = xmlNodeGetContent(certObj->nodesetval->nodeTab[0]);
+        if (content) {
+            certB64Raw = reinterpret_cast<const char*>(content);
+            xmlFree(content);
+        }
+    }
+    if (certObj) xmlXPathFreeObject(certObj);
+    xmlXPathFreeContext(xpathCtx);
+
+    std::string cleanB64;
+    cleanB64.reserve(certB64Raw.size());
+    for (char c : certB64Raw) {
+        if (!std::isspace(static_cast<unsigned char>(c))) {
+            cleanB64.push_back(c);
+        }
+    }
+    if (cleanB64.empty()) {
+        xmlFreeDoc(doc);
+        outError = "La firma XMLDSig no contiene un certificado ds:X509Certificate válido.";
+        return false;
+    }
+
+    BIO* b64 = BIO_new(BIO_f_base64());
+    if (!b64) {
+        xmlFreeDoc(doc);
+        outError = "Error interno al inicializar decodificador Base64.";
+        return false;
+    }
+    BIO_set_flags(b64, BIO_FLAGS_BASE64_NO_NL);
+    BIO* mem = BIO_new_mem_buf(cleanB64.data(), static_cast<int>(cleanB64.size()));
+    if (!mem) {
+        BIO_free(b64);
+        xmlFreeDoc(doc);
+        outError = "Error interno al asignar memoria para el certificado.";
+        return false;
+    }
+    BIO* bio = BIO_push(b64, mem);
+    X509* cert = d2i_X509_bio(bio, nullptr);
+    BIO_free_all(bio);
+
+    if (!cert) {
+        xmlFreeDoc(doc);
+        outError = "El certificado X.509 embebido no pudo ser decodificado.";
+        return false;
+    }
+
+    outSubject = formatX509NameFull(X509_get_subject_name(cert));
+    int notBeforeCmp = X509_cmp_current_time(X509_get0_notBefore(cert));
+    int notAfterCmp = X509_cmp_current_time(X509_get0_notAfter(cert));
+
+    std::vector<unsigned char> certDer;
+    int derLen = i2d_X509(cert, nullptr);
+    if (derLen > 0) {
+        certDer.resize(static_cast<size_t>(derLen));
+        unsigned char* p = certDer.data();
+        i2d_X509(cert, &p);
+    }
+    X509_free(cert);
+
+    if (notBeforeCmp > 0) {
+        xmlFreeDoc(doc);
+        outError = "El certificado digital provisto aún no ha entrado en vigencia.";
+        return false;
+    }
+    if (notAfterCmp < 0) {
+        xmlFreeDoc(doc);
+        outError = "El certificado digital provisto ha expirado.";
+        return false;
+    }
+    if (certDer.empty()) {
+        xmlFreeDoc(doc);
+        outError = "No se pudo serializar el certificado X.509 para verificación.";
+        return false;
+    }
+
+    xmlSecKeyPtr key = xmlSecCryptoAppKeyLoadMemory(
+        certDer.data(),
+        certDer.size(),
+        xmlSecKeyDataFormatCertDer,
+        nullptr,
+        nullptr,
+        nullptr);
+    if (!key) {
+        xmlFreeDoc(doc);
+        outError = "No se pudo extraer la llave pública del certificado X.509.";
+        return false;
+    }
+
+    xmlSecDSigCtxPtr dsigCtx = xmlSecDSigCtxCreate(nullptr);
+    if (!dsigCtx) {
+        xmlSecKeyDestroy(key);
+        xmlFreeDoc(doc);
+        outError = "No se pudo crear el contexto de verificación XMLDSig.";
+        return false;
+    }
+    dsigCtx->signKey = key;
+
+    int verifyRc = xmlSecDSigCtxVerify(dsigCtx, sigNode);
+    bool verified = (verifyRc == 0 && dsigCtx->status == xmlSecDSigStatusSucceeded);
+
+    xmlSecDSigCtxDestroy(dsigCtx);
+    xmlFreeDoc(doc);
+
+    if (!verified) {
+        outError = "La firma criptográfica XMLDSig es inválida o el documento fue alterado.";
+        return false;
+    }
+
+    return true;
+}
+
 }

@@ -49,9 +49,12 @@ void JwtAuthFilter::doFilter(const HttpRequestPtr& req, FilterCallback&& fcb,
                        : std::string{};
         };
 
+        std::string tenantId = getClaim("tenant_id");
         req->attributes()->insert("userId", getClaim("nameid"));
         req->attributes()->insert("username", getClaim("name"));
         req->attributes()->insert("role", getClaim("role"));
+        req->attributes()->insert("tenantId", tenantId.empty() ? std::string("default-tenant") : tenantId);
+        req->attributes()->insert("clientType", std::string("user"));
     } catch (const std::exception& ex) {
         fcb(unauthorized(std::string("Invalid token: ") + ex.what()));
         return;

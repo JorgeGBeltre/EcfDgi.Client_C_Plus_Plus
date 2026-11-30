@@ -199,7 +199,8 @@ jobs:
           worker_secret = clean(parsed.get('WORKER_SECRET_KEY') or parsed.get('WorkerSecretKey')) or jwt_secret
           cert_enc_key = clean(parsed.get('CERT_ENCRYPTION_KEY') or parsed.get('Security__CertificateEncryptionKey')) or jwt_secret
 
-          dgii_env = f"""ConnectionStrings__DefaultConnection=Host=ecf-postgres-db;Port=5432;Database={db_name};Username={db_user};Password={db_pass}
+          dgii_env = f"""ASPNETCORE_ENVIRONMENT=Production
+          ConnectionStrings__DefaultConnection=Host=ecf-postgres-db;Port=5432;Database={db_name};Username={db_user};Password={db_pass}
           ConnectionStrings__Redis=saas-ecf-redis-db:6379,password={redis_pass}
           REDIS_PASSWORD={redis_pass}
           WorkerKeyId={worker_key_id}

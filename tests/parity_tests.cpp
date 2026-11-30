@@ -8,6 +8,7 @@
 #include "Domain/Entities/EcfDocument.h"
 #include "Domain/Entities/EcfClientOptions.h"
 #include "Infrastructure/Security/EcfSecurityUtils.h"
+#include "Infrastructure/Security/EcfXmlSigner.h"
 #include "Infrastructure/Dgii/EcfEnvironmentConfig.h"
 #include "Domain/Enums/AmbienteEnum.h"
 #include "Infrastructure/Dgii/DgiiDirectTransport.h"
@@ -567,6 +568,52 @@ int main() {
               "Rule 1381: E34 modifying E31 emits <RNCComprador> even when IdentificadorExtranjero was duplicated");
         CHECK(xmlNote.find("<IdentificadorExtranjero>") == std::string::npos,
               "Rule 1381: E34 modifying E31 suppresses duplicated <IdentificadorExtranjero>");
+    }
+
+    {
+        infra::EcfXmlSigner testSigner;
+        std::string seedXml =
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+            "<SemillaModel>\n"
+            "  <valor>seed-12345</valor>\n"
+            "  <fecha>2026-11-30T12:00:00Z</fecha>\n"
+            "</SemillaModel>";
+        std::string signedSeed = testSigner.signXml(seedXml, "101000001");
+
+        std::string subj;
+        std::string err;
+        CHECK(infra::EcfXmlSigner::verifyEnvelopedXmlSignature(signedSeed, {"SemillaModel"}, subj, err),
+              "CPP-SEC-01: valid enveloped XMLDSig on SemillaModel passes cryptographic verification");
+        CHECK(!subj.empty(), "CPP-SEC-01: verified signature extracts X.509 certificate subject");
+
+        CHECK(!infra::EcfXmlSigner::verifyEnvelopedXmlSignature(signedSeed, {"ECF"}, subj, err),
+              "CPP-SEC-01: wrong root element name (SemillaModel vs ECF) is rejected");
+
+        std::string tamperedSeed = signedSeed;
+        auto pos = tamperedSeed.find("seed-12345");
+        if (pos != std::string::npos) {
+            tamperedSeed.replace(pos, 10, "seed-99999");
+        }
+        CHECK(!infra::EcfXmlSigner::verifyEnvelopedXmlSignature(tamperedSeed, {"SemillaModel"}, subj, err),
+              "CPP-SEC-01: tampered XML payload after signing fails cryptographic verification");
+
+        std::string forgedSigSeed = signedSeed;
+        auto sigPos = forgedSigSeed.find("SignatureValue>");
+        if (sigPos != std::string::npos) {
+            size_t idx = sigPos + 15;
+            while (idx < forgedSigSeed.size() && std::isspace(static_cast<unsigned char>(forgedSigSeed[idx]))) {
+                ++idx;
+            }
+            if (idx < forgedSigSeed.size()) {
+                forgedSigSeed[idx] = (forgedSigSeed[idx] == 'A') ? 'B' : 'A';
+            }
+        }
+        CHECK(!infra::EcfXmlSigner::verifyEnvelopedXmlSignature(forgedSigSeed, {"SemillaModel"}, subj, err),
+              "CPP-SEC-01: forged SignatureValue with valid X.509 certificate fails cryptographic verification");
+
+        std::string xxeProbe = "<?xml version=\"1.0\"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><SemillaModel><valor>&xxe;</valor></SemillaModel>";
+        CHECK(!infra::EcfXmlSigner::verifyEnvelopedXmlSignature(xxeProbe, {"SemillaModel"}, subj, err),
+              "CPP-SEC-01: DTD/ENTITY declaration in XML is strictly rejected");
     }
 
     std::printf("\nTotal failures: %d\n", failures);

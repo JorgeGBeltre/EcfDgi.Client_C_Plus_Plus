@@ -11,7 +11,7 @@ void AdminRoleFilter::doFilter(const HttpRequestPtr& req, FilterCallback&& fcb,
         role = attr->get<std::string>("role");
     }
 
-    if (role != "Admin") {
+    if (role != "Admin" && role != "SuperAdmin") {
         Json::Value body;
         body["title"] = "Forbidden";
         body["status"] = 403;

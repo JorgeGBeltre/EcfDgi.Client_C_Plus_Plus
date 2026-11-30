@@ -25,6 +25,12 @@ public:
     std::chrono::system_clock::time_point notBefore() const { return notBefore_; }
     std::chrono::system_clock::time_point notAfter() const { return notAfter_; }
 
+    static bool verifyEnvelopedXmlSignature(
+        const std::string& xmlContent,
+        const std::vector<std::string>& allowedRootNames,
+        std::string& outSubject,
+        std::string& outError);
+
 private:
     std::vector<unsigned char> pfxBytes_;
     std::string pfxPassword_;
