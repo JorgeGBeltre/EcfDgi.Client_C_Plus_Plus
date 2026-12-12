@@ -310,23 +310,152 @@ std::string normalizeFechaDgii(const std::string& value) {
     return out;
 }
 
-int parseDateToDays(const std::string& raw) {
-    if (raw.empty()) return 0;
+namespace {
+
+bool tryParseDgiiDateToDays(const std::string& raw, int& outDays) {
+    if (raw.empty()) return false;
     std::string norm = normalizeFechaDgii(raw);
     static const std::regex rgx(R"(^(\d{2})-(\d{2})-(\d{4})$)");
     std::smatch m;
-    if (std::regex_match(norm, m, rgx)) {
-        int d = std::stoi(m[1].str());
-        int mon = std::stoi(m[2].str());
-        int y = std::stoi(m[3].str());
-        std::tm tm = {};
-        tm.tm_mday = d;
-        tm.tm_mon = mon - 1;
-        tm.tm_year = y - 1900;
-        std::time_t t = std::mktime(&tm);
-        if (t != static_cast<std::time_t>(-1)) {
-            return static_cast<int>(t / 86400);
+    if (!std::regex_match(norm, m, rgx)) {
+        return false;
+    }
+    int d = std::stoi(m[1].str());
+    int mon = std::stoi(m[2].str());
+    int y = std::stoi(m[3].str());
+    if (y < 1900 || y > 9999 || mon < 1 || mon > 12 || d < 1) {
+        return false;
+    }
+    static const int daysPerMonth[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    bool isLeap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    int maxDay = daysPerMonth[mon - 1] + ((mon == 2 && isLeap) ? 1 : 0);
+    if (d > maxDay) {
+        return false;
+    }
+    int yr = y - (mon <= 2 ? 1 : 0);
+    int era = (yr >= 0 ? yr : yr - 399) / 400;
+    unsigned yoe = static_cast<unsigned>(yr - era * 400);
+    unsigned doy = (153u * static_cast<unsigned>(mon + (mon > 2 ? -3 : 9)) + 2u) / 5u + static_cast<unsigned>(d) - 1u;
+    unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    outDays = era * 146097 + static_cast<int>(doe);
+    return true;
+}
+
+std::string extractSimpleXmlTagValue(const std::string& xml, const std::string& tagName) {
+    if (xml.empty() || tagName.empty()) return "";
+    std::string openTag = "<" + tagName + ">";
+    std::string closeTag = "</" + tagName + ">";
+    size_t start = xml.find(openTag);
+    if (start == std::string::npos) return "";
+    start += openTag.size();
+    size_t end = xml.find(closeTag, start);
+    if (end == std::string::npos || end <= start) return "";
+    return trimCopy(xml.substr(start, end - start));
+}
+
+std::string extractIsoDatePrefix(const std::string& isoValue) {
+    std::string trimmed = trimCopy(isoValue);
+    if (trimmed.empty()) return "";
+    size_t sep = trimmed.find_first_of("T ");
+    if (sep != std::string::npos) {
+        trimmed = trimmed.substr(0, sep);
+    } else if (trimmed.size() > 10) {
+        trimmed = trimmed.substr(0, 10);
+    }
+    return trimCopy(trimmed);
+}
+
+}
+
+std::optional<std::string> resolveNoteModificationMetadata(
+    CanonicalDocumentDto& dto,
+    const std::string& modifiedDocumentXml,
+    const std::optional<std::string>& modifiedReceiptDateIso) {
+    std::string tipo = toUpperCopy(trimCopy(dto.tipoComprobante));
+    bool isCreditNote = (tipo == "E34" || tipo == "34");
+    bool isDebitNote = (tipo == "E33" || tipo == "33");
+    std::string rawRef = trimCopy(dto.references.correctsENcf);
+    bool isContingencyReplacement = (dto.references.codigoModificacion.value_or(0) == 4 && !rawRef.empty());
+
+    if ((!isCreditNote && !isDebitNote && !isContingencyReplacement) || rawRef.empty()) {
+        return std::nullopt;
+    }
+
+    std::string origFechaEmision = extractSimpleXmlTagValue(modifiedDocumentXml, "FechaEmision");
+    if (!origFechaEmision.empty()) {
+        dto.references.fechaNcfModificado = normalizeFechaDgii(origFechaEmision);
+    } else if (modifiedReceiptDateIso.has_value()) {
+        std::string datePrefix = extractIsoDatePrefix(*modifiedReceiptDateIso);
+        if (!datePrefix.empty()) {
+            dto.references.fechaNcfModificado = normalizeFechaDgii(datePrefix);
         }
+    }
+
+    std::string normalizedEmision = normalizeFechaDgii(dto.header.fechaEmision);
+    std::string rawMod = dto.references.fechaNcfModificado.value_or("");
+    std::string normalizedModificado = !trimCopy(rawMod).empty()
+        ? normalizeFechaDgii(rawMod)
+        : normalizedEmision;
+    dto.references.fechaNcfModificado = normalizedModificado;
+
+    int emisionDays = 0;
+    int modificadoDays = 0;
+    if (tryParseDgiiDateToDays(normalizedEmision, emisionDays) &&
+        tryParseDgiiDateToDays(normalizedModificado, modificadoDays)) {
+        if (modificadoDays > emisionDays) {
+            return "References.FechaNcfModificado (" + normalizedModificado +
+                   ") no puede ser posterior a Header.FechaEmision (" + normalizedEmision + ").";
+        }
+        if (isCreditNote) {
+            dto.references.indicadorNotaCredito = (emisionDays - modificadoDays) > 30 ? 1 : 0;
+        }
+    }
+
+    return std::nullopt;
+}
+
+bool isDuplicateRule156RejectedRetry(
+    const CanonicalDocumentDto& dto,
+    const std::string& existingDgiiResponse,
+    const std::string& previousXml) {
+    if (existingDgiiResponse.empty() || previousXml.empty()) {
+        return false;
+    }
+    std::string upperResp = toUpperCopy(existingDgiiResponse);
+    if (upperResp.find("[156]") == std::string::npos) {
+        return false;
+    }
+    std::string tipo = toUpperCopy(trimCopy(dto.tipoComprobante));
+    if (tipo != "E34" && tipo != "34") {
+        return false;
+    }
+
+    std::string prevEmision = extractSimpleXmlTagValue(previousXml, "FechaEmision");
+    std::string prevNcfMod = extractSimpleXmlTagValue(previousXml, "NCFModificado");
+    std::string prevFechaMod = extractSimpleXmlTagValue(previousXml, "FechaNCFModificado");
+    std::string prevIndicador = extractSimpleXmlTagValue(previousXml, "IndicadorNotaCredito");
+    if (prevEmision.empty()) {
+        return false;
+    }
+
+    std::string nextEmision = normalizeFechaDgii(dto.header.fechaEmision);
+    std::string nextNcfMod = normalizeNcfReference(dto.references.correctsENcf);
+    std::string rawMod = dto.references.fechaNcfModificado.value_or("");
+    std::string nextFechaMod = !trimCopy(rawMod).empty()
+        ? normalizeFechaDgii(rawMod)
+        : nextEmision;
+    std::string nextIndicador = std::to_string(dto.references.indicadorNotaCredito.value_or(0));
+
+    return toUpperCopy(prevEmision) == toUpperCopy(nextEmision) &&
+           toUpperCopy(prevNcfMod) == toUpperCopy(nextNcfMod) &&
+           toUpperCopy(prevFechaMod) == toUpperCopy(nextFechaMod) &&
+           toUpperCopy(prevIndicador) == toUpperCopy(nextIndicador);
+}
+
+int parseDateToDays(const std::string& raw) {
+    int outDays = 0;
+    if (tryParseDgiiDateToDays(raw, outDays)) {
+        return outDays;
     }
     return 0;
 }
@@ -1291,7 +1420,10 @@ std::string buildXmlFromCanonical(const CanonicalDocumentDto& dto,
         if (dto.references.rncOtroContribuyente.has_value() && !dto.references.rncOtroContribuyente->empty()) {
             ss << "    <RNCOtroContribuyente>" << escapeXml(trimCopy(*dto.references.rncOtroContribuyente)) << "</RNCOtroContribuyente>\n";
         }
-        std::string fechaNcfModificado = normalizeFechaDgii(dto.references.fechaNcfModificado.value_or(""));
+        std::string rawFechaMod = dto.references.fechaNcfModificado.value_or("");
+        std::string fechaNcfModificado = !trimCopy(rawFechaMod).empty()
+            ? normalizeFechaDgii(rawFechaMod)
+            : normalizeFechaDgii(dto.header.fechaEmision);
         ss << "    <FechaNCFModificado>" << fechaNcfModificado << "</FechaNCFModificado>\n";
         if (dto.references.codigoModificacion.has_value()) {
             ss << "    <CodigoModificacion>" << *dto.references.codigoModificacion << "</CodigoModificacion>\n";

@@ -718,6 +718,33 @@ std::optional<std::string> resolveAndValidateNoteBuyerIdentifiers(app::Canonical
     return std::nullopt;
 }
 
+std::optional<std::string> resolveAndValidateNoteModificationMetadata(app::CanonicalDocumentDto& dto,
+                                                                      AppServices::Scope& scope,
+                                                                      const std::string& effectiveTenantId,
+                                                                      const std::string& effectiveRnc,
+                                                                      const std::string& ambStr) {
+    std::string rawRef = dto.references.correctsENcf;
+    while (!rawRef.empty() && std::isspace(static_cast<unsigned char>(rawRef.front()))) rawRef.erase(rawRef.begin());
+    while (!rawRef.empty() && std::isspace(static_cast<unsigned char>(rawRef.back()))) rawRef.pop_back();
+
+    std::string origXml;
+    std::optional<std::string> origReceiptDate = std::nullopt;
+    if (!rawRef.empty() && startsWithNoCase(rawRef, "E")) {
+        try {
+            auto candidate = scope.docs->getByENcf(rawRef);
+            if (candidate.has_value() &&
+                (candidate->tenantId == effectiveTenantId || candidate->rncEmisor == effectiveRnc) &&
+                (!candidate->ambiente.has_value() || *candidate->ambiente == ambStr) &&
+                candidate->state != "RejectedByDgii") {
+                origXml = candidate->signedXmlContent.value_or(candidate->xmlContent);
+                origReceiptDate = candidate->receiptDate;
+            }
+        } catch (...) {}
+    }
+
+    return app::resolveNoteModificationMetadata(dto, origXml, origReceiptDate);
+}
+
 HttpResponsePtr handleExistingDocument(domain::EcfDocument& existingDoc,
                                        app::CanonicalDocumentDto& dto,
                                        const std::string& editSequence,
@@ -747,9 +774,35 @@ HttpResponsePtr handleExistingDocument(domain::EcfDocument& existingDoc,
         if (buyerErr.has_value()) {
             return json(err(*buyerErr), k400BadRequest);
         }
+        auto modMetaErr = resolveAndValidateNoteModificationMetadata(dto, scope, tenantId, emisorRnc, ambStr);
+        if (modMetaErr.has_value()) {
+            return json(err(*modMetaErr), k400BadRequest);
+        }
         auto currInfo = app::resolveCanonicalCurrency(dto.currency);
         double incomingTotalDop = std::round(dto.totals.montoTotal * currInfo.exchangeRate * 100.0) / 100.0;
+        if (dto.tipoComprobante == "E34" && !dto.references.correctsENcf.empty()) {
+            try {
+                auto modDoc = scope.docs->getByENcf(dto.references.correctsENcf);
+                if (modDoc.has_value() &&
+                    (modDoc->tenantId == tenantId || modDoc->rncEmisor == emisorRnc) &&
+                    (!modDoc->ambiente.has_value() || *modDoc->ambiente == ambStr) &&
+                    modDoc->state != "RejectedByDgii" &&
+                    modDoc->totalAmount > 0.0 &&
+                    incomingTotalDop > modDoc->totalAmount + 0.05) {
+                    return json(err("Regla DGII [615]: El monto total de la Nota de Crédito Electrónica no puede ser mayor al monto total del NCF modificado (" + dto.references.correctsENcf + ")."), k400BadRequest);
+                }
+            } catch (...) {}
+        }
         std::string prevResp = existingDoc.dgiiResponseXml.value_or("");
+        std::string prevXml = existingDoc.signedXmlContent.value_or(existingDoc.xmlContent);
+        if (app::isDuplicateRule156RejectedRetry(dto, prevResp, prevXml)) {
+            Json::Value rejBody;
+            rejBody["error"] = prevResp;
+            rejBody["documentId"] = existingDoc.id;
+            rejBody["eNcf"] = existingDoc.eNcf;
+            rejBody["state"] = existingDoc.state;
+            return json(rejBody, k400BadRequest);
+        }
         if ((prevResp.find("[615]") != std::string::npos ||
              prevResp.find("no puede ser mayor al monto total") != std::string::npos) &&
             std::abs(incomingTotalDop - existingDoc.totalAmount) <= 0.05) {
@@ -1113,6 +1166,12 @@ void DocumentsController::submit(const HttpRequestPtr& req,
             auto buyerRuleError = resolveAndValidateNoteBuyerIdentifiers(dto, scope, effectiveRnc, ambStr);
             if (buyerRuleError.has_value()) {
                 cb(json(err(*buyerRuleError), k400BadRequest));
+                return;
+            }
+
+            auto modMetadataError = resolveAndValidateNoteModificationMetadata(dto, scope, effectiveTenantId, effectiveRnc, ambStr);
+            if (modMetadataError.has_value()) {
+                cb(json(err(*modMetadataError), k400BadRequest));
                 return;
             }
 

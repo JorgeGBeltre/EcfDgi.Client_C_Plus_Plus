@@ -616,6 +616,69 @@ int main() {
               "CPP-SEC-01: DTD/ENTITY declaration in XML is strictly rejected");
     }
 
+    {
+        app::CanonicalDocumentDto dtoRetro;
+        dtoRetro.tipoComprobante = "E34";
+        dtoRetro.header.fechaEmision = "2026-10-01";
+        dtoRetro.header.rncComprador = "131234567";
+        dtoRetro.header.razonSocialComprador = "COMERCIAL EJEMPLO SRL";
+        dtoRetro.references.correctsENcf = "B0100083115";
+        dtoRetro.references.codigoModificacion = 3;
+        dtoRetro.totals.montoSubtotal = 500.0;
+        dtoRetro.totals.montoGravadoTotal = 500.0;
+        dtoRetro.totals.montoItbis = 90.0;
+        dtoRetro.totals.montoTotal = 590.0;
+
+        std::string xmlRetro = app::buildXmlFromCanonical(dtoRetro, "E340000000901", "101000001", "EMPRESA DEMO SRL");
+        CHECK(xmlRetro.find("<FechaNCFModificado>01-10-2026</FechaNCFModificado>") != std::string::npos,
+              "Rule 156: omitted FechaNCFModificado falls back to Header.FechaEmision instead of today");
+
+        app::CanonicalDocumentDto dtoGt30 = dtoRetro;
+        dtoGt30.header.fechaEmision = "2026-11-20";
+        dtoGt30.references.correctsENcf = "E310000000500";
+        dtoGt30.references.fechaNcfModificado = "2026-11-19";
+        dtoGt30.references.indicadorNotaCredito = 0;
+        std::string origXml = "<ECF><Encabezado><IdDoc><FechaEmision>10-10-2026</FechaEmision></IdDoc></Encabezado></ECF>";
+        auto errGt30 = app::resolveNoteModificationMetadata(dtoGt30, origXml, std::nullopt);
+        CHECK(!errGt30.has_value(),
+              "Rule 156: valid modified document XML date resolves without error");
+        CHECK(dtoGt30.references.fechaNcfModificado.has_value() && *dtoGt30.references.fechaNcfModificado == "10-10-2026",
+              "Rule 156: authoritative XML FechaEmision overrides stale ERP FechaNcfModificado");
+        CHECK(dtoGt30.references.indicadorNotaCredito.has_value() && *dtoGt30.references.indicadorNotaCredito == 1,
+              "Rule 156: elapsed > 30 days sets IndicadorNotaCredito = 1");
+
+        app::CanonicalDocumentDto dtoEq30 = dtoRetro;
+        dtoEq30.header.fechaEmision = "2026-12-01";
+        dtoEq30.references.correctsENcf = "E310000000501";
+        std::string origXmlNov1 = "<ECF><Encabezado><IdDoc><FechaEmision>01-11-2026</FechaEmision></IdDoc></Encabezado></ECF>";
+        auto errEq30 = app::resolveNoteModificationMetadata(dtoEq30, origXmlNov1, std::nullopt);
+        CHECK(!errEq30.has_value() && dtoEq30.references.indicadorNotaCredito.value_or(-1) == 0,
+              "Rule 156: exact 30-day elapsed boundary sets IndicadorNotaCredito = 0");
+
+        app::CanonicalDocumentDto dtoDay31 = dtoRetro;
+        dtoDay31.header.fechaEmision = "2026-12-02";
+        dtoDay31.references.correctsENcf = "E310000000501";
+        auto errDay31 = app::resolveNoteModificationMetadata(dtoDay31, origXmlNov1, std::nullopt);
+        CHECK(!errDay31.has_value() && dtoDay31.references.indicadorNotaCredito.value_or(-1) == 1,
+              "Rule 156: 31-day elapsed boundary sets IndicadorNotaCredito = 1");
+
+        app::CanonicalDocumentDto dtoChrono = dtoRetro;
+        dtoChrono.header.fechaEmision = "2026-11-10";
+        dtoChrono.references.fechaNcfModificado = "2026-11-15";
+        auto errChrono = app::resolveNoteModificationMetadata(dtoChrono, "", std::nullopt);
+        CHECK(errChrono.has_value(),
+              "Rule 156: FechaNcfModificado after FechaEmision is rejected before sequence allocation");
+
+        std::string prevRejectedXml = app::buildXmlFromCanonical(dtoGt30, "E340000000902", "101000001", "EMPRESA DEMO SRL");
+        CHECK(app::isDuplicateRule156RejectedRetry(dtoGt30, "[Rechazado] [156] IndicadorNotaCredito invalido", prevRejectedXml),
+              "Rule 156: identical [156]-rejected payload is blocked from burning a new E34 sequence");
+        app::CanonicalDocumentDto dtoHealed = dtoGt30;
+        dtoHealed.references.fechaNcfModificado = "15-11-2026";
+        dtoHealed.references.indicadorNotaCredito = 0;
+        CHECK(!app::isDuplicateRule156RejectedRetry(dtoHealed, "[Rechazado] [156] IndicadorNotaCredito invalido", prevRejectedXml),
+              "Rule 156: healed FechaNcfModificado/IndicadorNotaCredito allows retry with fresh sequence");
+    }
+
     std::printf("\nTotal failures: %d\n", failures);
     return failures > 0 ? 1 : 0;
 }

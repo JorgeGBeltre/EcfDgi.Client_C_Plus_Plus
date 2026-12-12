@@ -47,6 +47,16 @@ std::string truncateUtf8(const std::string& str, size_t maxChars);
 
 std::string normalizeFechaDgii(const std::string& value);
 
+std::optional<std::string> resolveNoteModificationMetadata(
+    CanonicalDocumentDto& dto,
+    const std::string& modifiedDocumentXml = "",
+    const std::optional<std::string>& modifiedReceiptDateIso = std::nullopt);
+
+bool isDuplicateRule156RejectedRetry(
+    const CanonicalDocumentDto& dto,
+    const std::string& existingDgiiResponse,
+    const std::string& previousXml);
+
 std::vector<ProcessedLineItem> normalizeCanonicalLines(const std::vector<CanonicalLineDto>& lines, double defaultTotal = 0.0);
 
 void appendRetencion(std::ostringstream& ss, const std::optional<CanonicalRetentionDto>& retention, const std::string& tipoEcf);
