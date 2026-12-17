@@ -16,6 +16,7 @@
 
 #include "Application/Services/EcfValidator.h"
 #include "Domain/Entities/Rfce.h"
+#include "Domain/Exceptions/EcfException.h"
 #include "Infrastructure/Security/CertificateExpiryPolicy.h"
 #include "Infrastructure/Security/TenantSignerResolver.h"
 #include "Infrastructure/Security/EcfXmlSigner.h"
@@ -127,20 +128,31 @@ int main() {
     }
 
     {
-
-        CHECK(infra::TenantSignerResolver::decryptPasswordIfEncrypted("PlainTextPass123") == "PlainTextPass123",
-              "decryptPasswordIfEncrypted preserves plaintext passwords");
-
         CHECK(infra::TenantSignerResolver::decryptPasswordIfEncrypted("") == "",
               "decryptPasswordIfEncrypted handles empty string");
 
-        CHECK(infra::TenantSignerResolver::decryptPasswordIfEncrypted("enc:v1:corrupt:bad") == "",
-              "decryptPasswordIfEncrypted safely handles corrupted enc:v1 prefix by returning empty string without throwing");
+        bool unprefixedThrew = false;
+        try {
+            (void)infra::TenantSignerResolver::decryptPasswordIfEncrypted("PlainTextPass123", "test-master-secret-key-for-hkdf-v3-validation-012345");
+        } catch (const domain::EcfSigningException&) {
+            unprefixedThrew = true;
+        }
+        CHECK(unprefixedThrew,
+              "decryptPasswordIfEncrypted fails closed on unprefixed plaintext password");
+
+        bool corruptThrew = false;
+        try {
+            (void)infra::TenantSignerResolver::decryptPasswordIfEncrypted("enc:v1:corrupt:bad", "test-master-secret-key-for-hkdf-v3-validation-012345");
+        } catch (const domain::EcfSigningException&) {
+            corruptThrew = true;
+        }
+        CHECK(corruptThrew,
+              "decryptPasswordIfEncrypted fails closed on corrupted enc:v1 envelope");
 
 #if defined(_WIN32)
-        _putenv_s("JWT_SECRET_KEY", "test-master-secret-key-for-hkdf-v3-validation-012345");
+        _putenv_s("STORAGE_ENCRYPTION_KEY", "test-master-secret-key-for-hkdf-v3-validation-012345");
 #else
-        setenv("JWT_SECRET_KEY", "test-master-secret-key-for-hkdf-v3-validation-012345", 1);
+        setenv("STORAGE_ENCRYPTION_KEY", "test-master-secret-key-for-hkdf-v3-validation-012345", 1);
 #endif
         {
             const std::string masterSecret = "test-master-secret-key-for-hkdf-v3-validation-012345";
@@ -182,9 +194,32 @@ int main() {
             CHECK(infra::TenantSignerResolver::decryptPasswordIfEncrypted(encV3, masterSecret, "acme-srl") == plainPwd,
                   "decryptPasswordIfEncrypted decrypts enc:v3: HKDF+AAD payload with matching tenantTag");
             CHECK(infra::TenantSignerResolver::decryptPasswordIfEncrypted(encV3, "", "acme-srl") == plainPwd,
-                  "decryptPasswordIfEncrypted resolves JWT_SECRET_KEY fallback for enc:v3: payload");
-            CHECK(infra::TenantSignerResolver::decryptPasswordIfEncrypted(encV3, masterSecret, "other-tenant") == "",
-                  "decryptPasswordIfEncrypted rejects enc:v3: payload when tenantTag AAD differs");
+                  "decryptPasswordIfEncrypted resolves STORAGE_ENCRYPTION_KEY for enc:v3: payload");
+
+            bool wrongTenantThrew = false;
+            try {
+                (void)infra::TenantSignerResolver::decryptPasswordIfEncrypted(encV3, masterSecret, "other-tenant");
+            } catch (const domain::EcfSigningException&) {
+                wrongTenantThrew = true;
+            }
+            CHECK(wrongTenantThrew,
+                  "decryptPasswordIfEncrypted fails closed when tenantTag AAD differs");
+
+#if defined(_WIN32)
+            _putenv_s("STORAGE_ENCRYPTION_KEY", "");
+            _putenv_s("JWT_SECRET_KEY", masterSecret.c_str());
+#else
+            unsetenv("STORAGE_ENCRYPTION_KEY");
+            setenv("JWT_SECRET_KEY", masterSecret.c_str(), 1);
+#endif
+            bool jwtOnlyThrew = false;
+            try {
+                (void)infra::TenantSignerResolver::decryptPasswordIfEncrypted(encV3, "", "acme-srl");
+            } catch (const domain::EcfSigningException&) {
+                jwtOnlyThrew = true;
+            }
+            CHECK(jwtOnlyThrew,
+                  "decryptPasswordIfEncrypted refuses JWT_SECRET_KEY fallback without STORAGE_ENCRYPTION_KEY");
         }
     }
 
