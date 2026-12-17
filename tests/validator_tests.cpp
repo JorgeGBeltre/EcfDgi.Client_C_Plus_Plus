@@ -277,9 +277,15 @@ int main() {
             "TAX PROCEDURES",
             "IDCDO-00112345678",
             false);
-        infra::EcfXmlSigner repSigner(personalTaxPfx, "testpwd");
+        infra::EcfXmlSigner repSigner(personalTaxPfx, "testpwd", "131234567");
         CHECK(repSigner.validateCertificateSn("131234567"),
-              "Dominican CA personal TAX PROCEDURES certificate (11-digit cedula) is authorized to sign for 9-digit corporate RNC");
+              "Dominican CA personal TAX PROCEDURES certificate bound to tenant RNC is authorized to sign for 9-digit corporate RNC");
+        CHECK(!repSigner.validateCertificateSn("131999999"),
+              "Dominican CA personal TAX PROCEDURES certificate is rejected for a different corporate RNC");
+
+        infra::EcfXmlSigner unboundRepSigner(personalTaxPfx, "testpwd");
+        CHECK(!unboundRepSigner.validateCertificateSn("131234567"),
+              "Unbound personal TAX PROCEDURES certificate is rejected when signing for arbitrary corporate RNC");
 
         auto corpPfx = buildTestPkcs12(
             "CAMARA DE COMERCIO Y PRODUCCION DE SANTO DOMINGO",
