@@ -17,13 +17,15 @@ struct AppConfig {
     std::string schemaPath = "db/schema.sql";
 
     std::string certEncryptionKey;
+    std::string storageEncryptionKey;
+    std::string storageEncryptionPreviousKey;
     infra::JwtSettings jwt;
     domain::EcfClientOptions ecfOptions;
     domain::EcfEmisorOptions emisorOptions;
     domain::EcfStatusPollingOptions statusPollingOptions;
 
     std::string workerKeyId = "default-worker-id";
-    std::string workerSecretKey = "WorkerSecretKey";
+    std::string workerSecretKey;
     std::string workerTenantId = "default-tenant";
     std::string workerAllowedRncs = "*";
 

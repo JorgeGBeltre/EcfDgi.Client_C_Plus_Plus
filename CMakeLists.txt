@@ -107,6 +107,7 @@ add_library(ecfdgii_core STATIC
     src/Infrastructure/Persistence/UnitOfWork.h
     src/Infrastructure/Security/EcfSecurityUtils.cpp
     src/Infrastructure/Security/EcfSecurityUtils.h
+    src/Infrastructure/Security/SecurityPolicyUtils.h
     src/Infrastructure/Security/EcfXmlSigner.cpp
     src/Infrastructure/Security/EcfXmlSigner.h
     src/Infrastructure/Security/TenantSignerResolver.cpp

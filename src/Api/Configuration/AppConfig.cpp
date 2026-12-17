@@ -1,4 +1,5 @@
 #include "Api/Configuration/AppConfig.h"
+#include "Infrastructure/Security/SecurityPolicyUtils.h"
 
 #include <nlohmann/json.hpp>
 
@@ -119,8 +120,21 @@ AppConfig AppConfig::load(const std::string& path) {
         throw std::runtime_error("Seguridad: JwtSettings:Secret no puede utilizar secretos por defecto de desarrollo en ambiente de producción.");
     }
 
+    if (const char* envStorage = std::getenv("STORAGE_ENCRYPTION_KEY")) cfg.storageEncryptionKey = envStorage;
+    else if (const char* envStorage2 = std::getenv("StorageEncryption__Key")) cfg.storageEncryptionKey = envStorage2;
+
+    if (const char* envPrev = std::getenv("STORAGE_ENCRYPTION_PREVIOUS_KEY")) cfg.storageEncryptionPreviousKey = envPrev;
+    else if (const char* envPrev2 = std::getenv("StorageEncryption__PreviousKey")) cfg.storageEncryptionPreviousKey = envPrev2;
+
     if (const char* envCert = std::getenv("CERT_ENCRYPTION_KEY")) cfg.certEncryptionKey = envCert;
     else if (const char* envCert2 = std::getenv("Security__CertificateEncryptionKey")) cfg.certEncryptionKey = envCert2;
+
+    if (cfg.storageEncryptionKey.empty() && !cfg.certEncryptionKey.empty()) {
+        cfg.storageEncryptionKey = cfg.certEncryptionKey;
+    }
+    if (cfg.certEncryptionKey.empty() && !cfg.storageEncryptionKey.empty()) {
+        cfg.certEncryptionKey = cfg.storageEncryptionKey;
+    }
 
     if (cfg.jwt.secret.length() < 32) {
         throw std::runtime_error("Seguridad: JwtSettings:Secret debe tener al menos 32 caracteres (256 bits) para firma HMAC-SHA256.");
@@ -203,6 +217,24 @@ AppConfig AppConfig::load(const std::string& path) {
     if (const char* envSecret = std::getenv("WORKER_SECRET_KEY")) cfg.workerSecretKey = envSecret;
     if (const char* envTenant = std::getenv("WORKER_TENANT_ID")) cfg.workerTenantId = envTenant;
     if (const char* envRncs = std::getenv("WORKER_ALLOWED_RNCS")) cfg.workerAllowedRncs = envRncs;
+
+    if (isProductionHost) {
+        if (cfg.workerSecretKey == "WorkerSecretKey" ||
+            cfg.workerSecretKey == kDevFallbackSecret ||
+            cfg.workerSecretKey == kTestFallbackSecret) {
+            throw std::runtime_error("Seguridad: WORKER_SECRET_KEY no puede utilizar secretos por defecto en produccion.");
+        }
+        infra::EcfSecurityUtils::validateDistinctProductionSecrets(
+            cfg.jwt.secret, cfg.workerSecretKey, cfg.storageEncryptionKey);
+    } else {
+        if (cfg.workerSecretKey.empty()) {
+            cfg.workerSecretKey = "DevOnly_WorkerSecretKey_Minimum_32_Bytes_2026!";
+        }
+        if (cfg.storageEncryptionKey.empty()) {
+            cfg.storageEncryptionKey = "DevOnly_StorageEncryptionKey_Min_32_Bytes_26!";
+            cfg.certEncryptionKey = cfg.storageEncryptionKey;
+        }
+    }
 
     return cfg;
 }

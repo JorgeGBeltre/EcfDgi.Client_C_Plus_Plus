@@ -47,6 +47,20 @@ public:
     std::vector<domain::VentanaMantenimiento> consultarVentanasMantenimiento() override;
     std::string verificarEstadoAmbiente(domain::AmbienteEnum ambiente) override;
 
+    static std::string buildConsultarResultadoUrl(const std::string& baseUrl,
+                                                  const std::string& trackId);
+    static std::string buildConsultarEstadoUrl(const std::string& baseUrl,
+                                               const domain::ConsultaEstadoRequest& req);
+    static std::string buildConsultarTrackIdsUrl(const std::string& baseUrl,
+                                                 const std::string& rncEmisor,
+                                                 const std::string& eNcf);
+    static std::string buildConsultarRfceUrl(const std::string& baseUrl,
+                                             const std::string& rncEmisor,
+                                             const std::string& eNcf,
+                                             const std::string& codigoSeguridad);
+    static std::string buildConsultarDirectorioPorRncUrl(const std::string& baseUrl,
+                                                         const std::string& rnc);
+
     static void validateDgiiResponse(const cpr::Response& resp) {
         if (resp.error.code != cpr::ErrorCode::OK) {
             throw domain::EcfException("Fallo de red/transporte con DGII: " + resp.error.message +

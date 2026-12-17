@@ -12,6 +12,7 @@ public:
     virtual std::string extractSignatureValue(const std::string& signedXml) = 0;
     virtual bool validateCertificateSn(const std::string& rncOCedula) const = 0;
     virtual bool usesFallbackCertificate() const = 0;
+    virtual std::string thumbprint() const { return ""; }
 };
 
 }

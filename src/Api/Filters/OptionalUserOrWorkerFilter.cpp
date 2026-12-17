@@ -96,7 +96,7 @@ void OptionalUserOrWorkerFilter::doFilter(const HttpRequestPtr& req, FilterCallb
         }
 
         const auto& config = AppServices::instance().config();
-        if (config.workerKeyId.empty()) {
+        if (config.workerKeyId.empty() || config.workerSecretKey.empty()) {
             fcb(unauthorized("Worker authentication is not configured."));
             return;
         }

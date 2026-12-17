@@ -11,8 +11,8 @@ namespace ecf::infra {
 class EcfXmlSigner : public domain::IEcfXmlSigner {
 public:
     EcfXmlSigner();
-    EcfXmlSigner(const std::string& pfxPath, const std::string& pfxPassword);
-    EcfXmlSigner(const std::vector<unsigned char>& pfxBytes, const std::string& pfxPassword);
+    EcfXmlSigner(const std::string& pfxPath, const std::string& pfxPassword, std::string boundTenantRnc = "");
+    EcfXmlSigner(const std::vector<unsigned char>& pfxBytes, const std::string& pfxPassword, std::string boundTenantRnc = "");
 
     std::string signXml(const std::string& xmlContent, const std::string& rncEmisor) override;
 
@@ -21,6 +21,8 @@ public:
     bool validateCertificateSn(const std::string& rncOCedula) const override;
 
     bool usesFallbackCertificate() const override { return usesFallbackCertificate_; }
+
+    std::string thumbprint() const override { return usesFallbackCertificate_ ? "" : certThumbprint_; }
 
     std::chrono::system_clock::time_point notBefore() const { return notBefore_; }
     std::chrono::system_clock::time_point notAfter() const { return notAfter_; }
@@ -37,6 +39,8 @@ private:
     std::string certSubject_;
     std::string certIssuer_;
     std::string certSan_;
+    std::string certThumbprint_;
+    std::string boundTenantRnc_;
     std::chrono::system_clock::time_point notBefore_{};
     std::chrono::system_clock::time_point notAfter_{};
     bool isSelfSigned_ = false;

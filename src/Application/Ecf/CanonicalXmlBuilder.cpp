@@ -1459,14 +1459,36 @@ std::string buildRfceXml(const domain::EcfDocument& doc,
        << "    <IdDoc>\n"
        << "      <TipoeCF>32</TipoeCF>\n"
        << "      <eNCF>" << doc.eNcf << "</eNCF>\n";
+    std::string sourceXml = doc.signedXmlContent.has_value() && !doc.signedXmlContent->empty()
+        ? *doc.signedXmlContent
+        : doc.xmlContent;
+    auto extractTag = [&](const std::string& tagName) -> std::string {
+        if (sourceXml.empty()) return "";
+        std::string openTag = "<" + tagName + ">";
+        std::string closeTag = "</" + tagName + ">";
+        auto a = sourceXml.find(openTag);
+        if (a == std::string::npos) return "";
+        a += openTag.size();
+        auto b = sourceXml.find(closeTag, a);
+        if (b == std::string::npos || b <= a) return "";
+        return trimCopy(sourceXml.substr(a, b - a));
+    };
+
     std::string rfceTipoIngreso = "01";
     if (dto && dto->header.tipoIngresos.has_value() && !dto->header.tipoIngresos->empty()) {
         rfceTipoIngreso = *dto->header.tipoIngresos;
         if (rfceTipoIngreso.length() == 1) rfceTipoIngreso = "0" + rfceTipoIngreso;
+    } else {
+        std::string xmlTipoIng = extractTag("TipoIngresos");
+        if (!xmlTipoIng.empty()) rfceTipoIngreso = xmlTipoIng;
     }
     int rfceTipoPago = 1;
     if (dto && dto->header.tipoPago.has_value() && *dto->header.tipoPago >= 1 && *dto->header.tipoPago <= 3) {
         rfceTipoPago = *dto->header.tipoPago;
+    } else {
+        std::string xmlTipoPago = extractTag("TipoPago");
+        if (xmlTipoPago == "2") rfceTipoPago = 2;
+        else if (xmlTipoPago == "3") rfceTipoPago = 3;
     }
     ss << "      <TipoIngresos>" << rfceTipoIngreso << "</TipoIngresos>\n"
        << "      <TipoPago>" << rfceTipoPago << "</TipoPago>\n"
@@ -1474,10 +1496,12 @@ std::string buildRfceXml(const domain::EcfDocument& doc,
        << "    <Emisor>\n"
        << "      <RNCEmisor>" << doc.rncEmisor << "</RNCEmisor>\n";
 
-    std::string safeEmisorName = truncateUtf8(emisorRazonSocial, 150);
+    std::string effectiveEmisorName = !emisorRazonSocial.empty() ? emisorRazonSocial : extractTag("RazonSocialEmisor");
+    if (effectiveEmisorName.empty()) effectiveEmisorName = "EMPRESA EMISORA";
+    std::string safeEmisorName = truncateUtf8(effectiveEmisorName, 150);
     ss << "      <RazonSocialEmisor>" << escapeXml(safeEmisorName) << "</RazonSocialEmisor>\n";
 
-    std::string rawFechaEmision = (dto && !dto->header.fechaEmision.empty()) ? dto->header.fechaEmision : "";
+    std::string rawFechaEmision = (dto && !dto->header.fechaEmision.empty()) ? dto->header.fechaEmision : extractTag("FechaEmision");
     std::string fechaEmision = normalizeFechaDgii(rawFechaEmision);
     ss << "      <FechaEmision>" << fechaEmision << "</FechaEmision>\n"
        << "    </Emisor>\n"
@@ -1490,9 +1514,10 @@ std::string buildRfceXml(const domain::EcfDocument& doc,
         }
     }
 
+    std::string xmlComprador = extractTag("RazonSocialComprador");
     std::string compradorName = (dto && !dto->header.razonSocialComprador.empty())
         ? dto->header.razonSocialComprador
-        : "CONSUMIDOR FINAL";
+        : (!xmlComprador.empty() ? xmlComprador : "CONSUMIDOR FINAL");
     std::string safeCompradorName = truncateUtf8(compradorName, 150);
     ss << "      <RazonSocialComprador>" << escapeXml(safeCompradorName) << "</RazonSocialComprador>\n"
        << "    </Comprador>\n"

@@ -188,10 +188,47 @@ RfceRecepcionResponse DgiiDirectTransport::sendRfce(const std::string& xmlConten
     return r;
 }
 
+std::string DgiiDirectTransport::buildConsultarResultadoUrl(const std::string& baseUrl,
+                                                            const std::string& trackId) {
+    return baseUrl + "/api/consultas/estado?trackid=" + EcfSecurityUtils::urlEncode(trackId);
+}
+
+std::string DgiiDirectTransport::buildConsultarEstadoUrl(const std::string& baseUrl,
+                                                         const ConsultaEstadoRequest& req) {
+    std::string url = baseUrl +
+                      "/api/consultas/estado?rncemisor=" + EcfSecurityUtils::urlEncode(req.rncEmisor) +
+                      "&ncfelectronico=" + EcfSecurityUtils::urlEncode(req.eNcf);
+    if (req.rncComprador && !req.rncComprador->empty())
+        url += "&rnccomprador=" + EcfSecurityUtils::urlEncode(*req.rncComprador);
+    if (req.codigoSeguridad && !req.codigoSeguridad->empty())
+        url += "&codigoseguridad=" + EcfSecurityUtils::urlEncode(*req.codigoSeguridad);
+    return url;
+}
+
+std::string DgiiDirectTransport::buildConsultarTrackIdsUrl(const std::string& baseUrl,
+                                                           const std::string& rncEmisor,
+                                                           const std::string& eNcf) {
+    return baseUrl + "/api/trackids/consulta?rncemisor=" + EcfSecurityUtils::urlEncode(rncEmisor) +
+           "&encf=" + EcfSecurityUtils::urlEncode(eNcf);
+}
+
+std::string DgiiDirectTransport::buildConsultarRfceUrl(const std::string& baseUrl,
+                                                       const std::string& rncEmisor,
+                                                       const std::string& eNcf,
+                                                       const std::string& codigoSeguridad) {
+    return EcfSecurityUtils::buildDgiiRfceConsultaUrl(baseUrl, rncEmisor, eNcf, codigoSeguridad);
+}
+
+std::string DgiiDirectTransport::buildConsultarDirectorioPorRncUrl(const std::string& baseUrl,
+                                                                   const std::string& rnc) {
+    return baseUrl + "/api/consultas/obtenerdirectorioporrnc?RNC=" + EcfSecurityUtils::urlEncode(rnc);
+}
+
 ConsultaResultadoResponse DgiiDirectTransport::consultarResultado(const std::string& trackId) {
+    const std::string url = buildConsultarResultadoUrl(config_.consultaResultadoUrl, trackId);
     auto resp = sendWithReactiveAuth([&](const std::string& token) {
         return cpr::Get(
-            cpr::Url{config_.consultaResultadoUrl + "/api/consultas/estado?trackid=" + trackId},
+            cpr::Url{url},
             cpr::Bearer{token}, cpr::Header{{"Accept", "application/json"}},
             cpr::Timeout{kDefaultReadTimeout},
             cpr::ConnectTimeout{kDefaultConnectTimeout});
@@ -213,13 +250,7 @@ ConsultaResultadoResponse DgiiDirectTransport::consultarResultado(const std::str
 }
 
 ConsultaEstadoResponse DgiiDirectTransport::consultarEstado(const ConsultaEstadoRequest& req) {
-    std::string url = config_.consultaEstadoUrl +
-                      "/api/consultas/estado?rncemisor=" + req.rncEmisor +
-                      "&ncfelectronico=" + req.eNcf;
-    if (req.rncComprador && !req.rncComprador->empty())
-        url += "&rnccomprador=" + *req.rncComprador;
-    if (req.codigoSeguridad && !req.codigoSeguridad->empty())
-        url += "&codigoseguridad=" + EcfSecurityUtils::urlEncode(*req.codigoSeguridad);
+    const std::string url = buildConsultarEstadoUrl(config_.consultaEstadoUrl, req);
 
     auto resp = sendWithReactiveAuth([&](const std::string& token) {
         return cpr::Get(cpr::Url{url}, cpr::Bearer{token},
@@ -245,10 +276,9 @@ ConsultaEstadoResponse DgiiDirectTransport::consultarEstado(const ConsultaEstado
 
 std::vector<TrackIdDetalle> DgiiDirectTransport::consultarTrackIds(const std::string& rncEmisor,
                                                                    const std::string& eNcf) {
+    const std::string url = buildConsultarTrackIdsUrl(config_.consultaTrackIdsUrl, rncEmisor, eNcf);
     auto resp = sendWithReactiveAuth([&](const std::string& token) {
-        return cpr::Get(cpr::Url{config_.consultaTrackIdsUrl +
-                                 "/api/trackids/consulta?rncemisor=" + rncEmisor +
-                                 "&encf=" + eNcf},
+        return cpr::Get(cpr::Url{url},
                         cpr::Bearer{token}, cpr::Header{{"Accept", "application/json"}},
                         cpr::Timeout{kDefaultReadTimeout},
                         cpr::ConnectTimeout{kDefaultConnectTimeout});
@@ -270,10 +300,9 @@ std::vector<TrackIdDetalle> DgiiDirectTransport::consultarTrackIds(const std::st
 RfceConsultaResponse DgiiDirectTransport::consultarRfce(const std::string& rncEmisor,
                                                         const std::string& eNcf,
                                                         const std::string& codigoSeguridad) {
+    const std::string url = buildConsultarRfceUrl(config_.consultaRfceUrl, rncEmisor, eNcf, codigoSeguridad);
     auto resp = sendWithReactiveAuth([&](const std::string& token) {
-        return cpr::Get(cpr::Url{config_.consultaRfceUrl +
-                                 "/api/Consultas/Consulta?RNC_Emisor=" + rncEmisor +
-                                 "&ENCF=" + eNcf + "&Cod_Seguridad_eCF=" + codigoSeguridad},
+        return cpr::Get(cpr::Url{url},
                         cpr::Bearer{token}, cpr::Header{{"Accept", "application/json"}},
                         cpr::Timeout{kDefaultReadTimeout},
                         cpr::ConnectTimeout{kDefaultConnectTimeout});
@@ -376,8 +405,7 @@ std::vector<DirectorioContribuyente> DgiiDirectTransport::consultarDirectorio() 
 }
 
 DirectorioContribuyente DgiiDirectTransport::consultarDirectorioPorRnc(const std::string& rnc) {
-    auto resp = cpr::Get(cpr::Url{config_.directorioUrl +
-                                  "/api/consultas/obtenerdirectorioporrnc?RNC=" + rnc},
+    auto resp = cpr::Get(cpr::Url{buildConsultarDirectorioPorRncUrl(config_.directorioUrl, rnc)},
                          cpr::Header{{"Accept", "application/json"}},
                          cpr::Timeout{kDefaultReadTimeout},
                          cpr::ConnectTimeout{kDefaultConnectTimeout});

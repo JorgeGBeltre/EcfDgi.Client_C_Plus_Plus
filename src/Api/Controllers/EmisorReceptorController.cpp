@@ -20,6 +20,7 @@
 
 #include "Api/AppServices.h"
 #include "Infrastructure/Security/CanonicalRequestHelper.h"
+#include "Infrastructure/Security/EcfSecurityUtils.h"
 #include "Infrastructure/Security/EcfXmlSigner.h"
 #include "Shared/Common/Sys.h"
 
@@ -275,10 +276,33 @@ bool isValidEncf(const std::string& s) {
     return true;
 }
 
+bool enforceFeRateLimit(const HttpRequestPtr& req,
+                        const std::function<void(const HttpResponsePtr&)>& callback) {
+    std::string clientIp = req->getHeader("X-Forwarded-For");
+    if (!clientIp.empty()) {
+        auto comma = clientIp.find(',');
+        if (comma != std::string::npos) clientIp = clientIp.substr(0, comma);
+        while (!clientIp.empty() && std::isspace(static_cast<unsigned char>(clientIp.front()))) clientIp.erase(clientIp.begin());
+        while (!clientIp.empty() && std::isspace(static_cast<unsigned char>(clientIp.back()))) clientIp.pop_back();
+    }
+    if (clientIp.empty()) {
+        clientIp = req->getPeerAddr().toIp();
+    }
+    if (!infra::EcfSecurityUtils::checkPerIpRateLimit("fe-receptor", clientIp, 30, std::chrono::seconds(60))) {
+        auto resp = HttpResponse::newHttpResponse();
+        resp->setStatusCode(k429TooManyRequests);
+        resp->setBody("Limite de solicitudes excedido en interfaz B2B Emisor-Receptor (maximo 30 por minuto).");
+        callback(resp);
+        return false;
+    }
+    return true;
+}
+
 }
 
 void EmisorReceptorController::recepcioneCF(const HttpRequestPtr& req,
                                             std::function<void(const HttpResponsePtr&)>&& callback) {
+    if (!enforceFeRateLimit(req, callback)) return;
     if (!isAuthorizedB2B(req)) {
         auto resp = HttpResponse::newHttpResponse();
         resp->setStatusCode(k401Unauthorized);
@@ -407,6 +431,7 @@ void EmisorReceptorController::recepcioneCF(const HttpRequestPtr& req,
 
 void EmisorReceptorController::aprobacionComercial(const HttpRequestPtr& req,
                                                   std::function<void(const HttpResponsePtr&)>&& callback) {
+    if (!enforceFeRateLimit(req, callback)) return;
     std::string callerSubject;
     if (!isAuthorizedB2B(req, &callerSubject)) {
         auto resp = HttpResponse::newHttpResponse();
@@ -528,11 +553,12 @@ void EmisorReceptorController::aprobacionComercial(const HttpRequestPtr& req,
     callback(resp);
 }
 
-void EmisorReceptorController::getSemilla(const HttpRequestPtr&,
+void EmisorReceptorController::getSemilla(const HttpRequestPtr& req,
                                          std::function<void(const HttpResponsePtr&)>&& callback) {
+    if (!enforceFeRateLimit(req, callback)) return;
     std::string seedVal = sys::newUuid();
     auto now = std::chrono::system_clock::now();
-    std::string fecha = formatIsoUtc(now);
+    std::string fecha = infra::EcfSecurityUtils::formatDominicanIsoOffset(now);
 
     {
         std::lock_guard<std::mutex> lock(g_seedMutex);
@@ -556,6 +582,7 @@ void EmisorReceptorController::getSemilla(const HttpRequestPtr&,
 
 void EmisorReceptorController::validarSemilla(const HttpRequestPtr& req,
                                              std::function<void(const HttpResponsePtr&)>&& callback) {
+    if (!enforceFeRateLimit(req, callback)) return;
     if (req->bodyLength() > kMaxSeedXmlBytes + 65536) {
         auto resp = HttpResponse::newHttpResponse();
         resp->setStatusCode(k400BadRequest);

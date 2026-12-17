@@ -15,11 +15,21 @@ class TenantSignerResolver : public domain::ITenantSignerResolver {
 public:
     TenantSignerResolver(std::string connectionString,
                          std::shared_ptr<domain::IEcfXmlSigner> defaultSigner,
-                         std::string masterKey = "");
+                         std::string masterKey = "",
+                         std::string previousMasterKey = "");
     ~TenantSignerResolver() override = default;
 
     std::shared_ptr<domain::IEcfXmlSigner> resolveSigner(const std::string& rnc) override;
     std::shared_ptr<domain::IEcfXmlSigner> resolveTenantSignerOnly(const std::string& rnc, const std::string& tenantId = "") override;
+
+    static std::string encryptPasswordV4(const std::string& plainText,
+                                         const std::string& storageKey,
+                                         const std::string& tenantCode = "");
+
+    static std::string decryptPasswordStrict(const std::string& encryptedText,
+                                             const std::string& primaryKey = "",
+                                             const std::string& previousKey = "",
+                                             const std::string& tenantCode = "");
 
     static std::string decryptPasswordIfEncrypted(const std::string& encryptedText,
                                                   const std::string& masterKey = "",
@@ -34,6 +44,7 @@ private:
     std::string connectionString_;
     std::shared_ptr<domain::IEcfXmlSigner> defaultSigner_;
     std::string masterKey_;
+    std::string previousMasterKey_;
     std::mutex mutex_;
     std::unordered_map<std::string, CachedSigner> cache_;
 };

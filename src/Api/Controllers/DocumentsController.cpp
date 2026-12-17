@@ -16,6 +16,7 @@
 #include <unordered_set>
 
 #include <drogon/utils/Utilities.h>
+#include <pqxx/pqxx>
 
 #include "Api/AppServices.h"
 #include "Api/JsonMapping.h"
@@ -118,14 +119,83 @@ std::string ambienteToString(domain::AmbienteEnum amb) {
     }
 }
 
+bool equalsThumbprintIgnoreCase(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::toupper(static_cast<unsigned char>(a[i])) !=
+            std::toupper(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isWorkerAuthorizedForDocumentRnc(const std::string& rnc,
+                                      const std::string& tenantId,
+                                      AppServices& services) {
+    const std::string cleanRnc = cleanDigits(rnc);
+    if (cleanRnc.empty()) return false;
+
+    const std::string& allowedCsv = services.config().workerAllowedRncs;
+    std::string trimmedCsv = allowedCsv;
+    while (!trimmedCsv.empty() && std::isspace(static_cast<unsigned char>(trimmedCsv.front()))) trimmedCsv.erase(trimmedCsv.begin());
+    while (!trimmedCsv.empty() && std::isspace(static_cast<unsigned char>(trimmedCsv.back()))) trimmedCsv.pop_back();
+
+    if (!trimmedCsv.empty() && trimmedCsv != "*") {
+        return EcfSecurityUtils::isWorkerRncListedInCsv(trimmedCsv, cleanRnc);
+    }
+
+    if (cleanRnc == cleanDigits(services.emisorOptions().rnc)) {
+        return true;
+    }
+
+    const std::string& connStr = services.config().connectionString;
+    if (connStr.empty() || connStr == "InMemory" || connStr == "inmemory") {
+        return true;
+    }
+
+    try {
+        pqxx::connection conn(connStr);
+        pqxx::nontransaction n(conn);
+        pqxx::result r;
+        if (!tenantId.empty() && tenantId != "default" && tenantId != "default-tenant") {
+            r = n.exec_params(
+                "SELECT 1 FROM \"Tenants\" "
+                "WHERE REPLACE(REPLACE(\"Rnc\", '-', ''), ' ', '') = $1 "
+                "  AND (\"Code\" = $2 OR \"Id\"::text = $2) "
+                "  AND \"IsActive\" = true "
+                "  AND COALESCE(\"IsDeleted\", false) = false "
+                "LIMIT 1;",
+                cleanRnc, tenantId);
+        } else {
+            r = n.exec_params(
+                "SELECT 1 FROM \"Tenants\" "
+                "WHERE REPLACE(REPLACE(\"Rnc\", '-', ''), ' ', '') = $1 "
+                "  AND \"IsActive\" = true "
+                "  AND COALESCE(\"IsDeleted\", false) = false "
+                "LIMIT 1;",
+                cleanRnc);
+        }
+        return !r.empty();
+    } catch (...) {
+        return false;
+    }
+}
+
 std::shared_ptr<domain::IEcfXmlSigner> resolveSigner(
     const std::string& tenantId,
     const std::string& rncEmisor,
     const std::optional<app::CanonicalCertificateDto>& certDto,
     bool isDefaultFallback,
-    AppServices& services) {
+    AppServices& services,
+    domain::AmbienteEnum ambiente = domain::AmbienteEnum::Certificacion) {
     if (isDefaultFallback) {
         return services.signer();
+    }
+
+    std::shared_ptr<domain::IEcfXmlSigner> registeredTenantSigner;
+    if (services.tenantSignerResolver() && !rncEmisor.empty()) {
+        registeredTenantSigner = services.tenantSignerResolver()->resolveTenantSignerOnly(rncEmisor, tenantId);
     }
 
     if (certDto.has_value() && certDto->certificateBase64.has_value() && !certDto->certificateBase64->empty()) {
@@ -145,15 +215,24 @@ std::shared_ptr<domain::IEcfXmlSigner> resolveSigner(
                     std::lock_guard<std::mutex> lk(cacheMtx);
                     auto it = pkcs12Cache.find(fpKey);
                     if (it != pkcs12Cache.end() && it->second.expiresAt > now) {
-                        return it->second.signer;
+                        if (ambiente != domain::AmbienteEnum::Produccion ||
+                            !registeredTenantSigner ||
+                            registeredTenantSigner->thumbprint().empty() ||
+                            equalsThumbprintIgnoreCase(it->second.signer->thumbprint(), registeredTenantSigner->thumbprint())) {
+                            return it->second.signer;
+                        }
                     }
                 }
 
                 auto rawBytes = drogon::utils::base64Decode(*certDto->certificateBase64);
                 if (rawBytes.size() <= 2 * 1024 * 1024) {
                     std::vector<unsigned char> bytes(rawBytes.begin(), rawBytes.end());
-                    auto loadedSigner = std::make_shared<infra::EcfXmlSigner>(bytes, pwd);
-                    if (rncEmisor.empty() || loadedSigner->validateCertificateSn(rncEmisor)) {
+                    auto loadedSigner = std::make_shared<infra::EcfXmlSigner>(bytes, pwd, rncEmisor);
+                    bool thumbprintAllowed = (ambiente != domain::AmbienteEnum::Produccion ||
+                                              !registeredTenantSigner ||
+                                              registeredTenantSigner->thumbprint().empty() ||
+                                              equalsThumbprintIgnoreCase(loadedSigner->thumbprint(), registeredTenantSigner->thumbprint()));
+                    if (thumbprintAllowed && (rncEmisor.empty() || loadedSigner->validateCertificateSn(rncEmisor))) {
                         std::lock_guard<std::mutex> lk(cacheMtx);
                         if (pkcs12Cache.size() >= 128) {
                             for (auto it = pkcs12Cache.begin(); it != pkcs12Cache.end();) {
@@ -186,15 +265,8 @@ std::shared_ptr<domain::IEcfXmlSigner> resolveSigner(
         }
     }
 
-    if (services.tenantSignerResolver() && !rncEmisor.empty()) {
-        try {
-            auto tenantSigner = services.tenantSignerResolver()->resolveTenantSignerOnly(rncEmisor, tenantId);
-            if (tenantSigner && tenantSigner != services.signer()) {
-                return tenantSigner;
-            }
-        } catch (...) {
-
-        }
+    if (registeredTenantSigner && registeredTenantSigner != services.signer()) {
+        return registeredTenantSigner;
     }
 
     std::string defaultCertDir = "/app/certificates";
@@ -1144,7 +1216,22 @@ void DocumentsController::submit(const HttpRequestPtr& req,
                 ? dto.header.razonSocialEmisor
                 : emisorRazonSocial;
 
-            auto effectiveSigner = resolveSigner(effectiveTenantId, effectiveRnc, dto.certificate, isDefaultFallback, services);
+            if ((clientType == "worker" || role == "Worker") && !isDefaultFallback) {
+                if (!isWorkerAuthorizedForDocumentRnc(effectiveRnc, effectiveTenantId, services)) {
+                    Json::Value errBody;
+                    errBody["error"] = "Forbidden: Emitter RNC is not registered or active on this platform.";
+                    cb(json(errBody, k403Forbidden));
+                    return;
+                }
+            }
+
+            std::shared_ptr<domain::IEcfXmlSigner> effectiveSigner;
+            try {
+                effectiveSigner = resolveSigner(effectiveTenantId, effectiveRnc, dto.certificate, isDefaultFallback, services, ambiente);
+            } catch (const std::exception& sex) {
+                cb(json(err(std::string("Error de seguridad al cargar el certificado del tenant: ") + sex.what()), k422UnprocessableEntity));
+                return;
+            }
             auto effectiveClient = resolveEcfClient(effectiveRnc, effectiveSigner, ambiente, isDefaultFallback, services);
 
             auto scope = services.makeScope(mapping::currentUserFrom(req));
@@ -1695,15 +1782,46 @@ void DocumentsController::reconcileBySourceTxnId(const HttpRequestPtr& req,
                     } else if (doc->state == "Uncertain" &&
                                lower == "no encontrado" &&
                                doc->signedXmlContent.has_value() && !doc->signedXmlContent->empty()) {
-                        std::string fileName = doc->rncEmisor + doc->eNcf + ".xml";
-                        auto reResp = client->sendEcf(*doc->signedXmlContent, fileName);
-                        if (!reResp.trackId.empty()) {
-                            doc->trackId = reResp.trackId;
-                            doc->state = "Signed";
-                            doc->sentToDgiiAt = sys::utcNowIso();
-                            doc->dgiiResponseXml = "Retransmitido automáticamente tras estado incierto.";
+                        if (effectiveSigner && !effectiveSigner->usesFallbackCertificate() &&
+                            !effectiveSigner->thumbprint().empty() &&
+                            EcfSecurityUtils::hasMismatchedEmbeddedCertificate(*doc->signedXmlContent, effectiveSigner->thumbprint())) {
+                            std::string unsignedEcf = EcfSecurityUtils::stripXmlSignature(*doc->signedXmlContent);
+                            std::string reSignedEcf = effectiveSigner->signXml(unsignedEcf, doc->rncEmisor);
+                            doc->signedXmlContent = reSignedEcf;
+                            doc->securityCode = EcfSecurityUtils::calcularCodigoSeguridad(reSignedEcf);
                             scope.docs->update(*doc);
                             scope.uow->saveChanges();
+                        }
+
+                        bool isRfce = (doc->eNcf.rfind("E32", 0) == 0 || doc->eNcf.rfind("e32", 0) == 0) && doc->totalAmount < 250000.0;
+                        std::string fileName = doc->rncEmisor + doc->eNcf + ".xml";
+                        if (isRfce && effectiveSigner && !effectiveSigner->usesFallbackCertificate()) {
+                            std::string rfceXml = app::buildRfceXml(*doc, nullptr, "");
+                            std::string signedRfce = effectiveSigner->signXml(rfceXml, doc->rncEmisor);
+                            auto rfceResp = client->sendRfce(signedRfce, fileName);
+                            std::string rfceEstado = rfceResp.estado;
+                            while (!rfceEstado.empty() && std::isspace(static_cast<unsigned char>(rfceEstado.front()))) rfceEstado.erase(rfceEstado.begin());
+                            while (!rfceEstado.empty() && std::isspace(static_cast<unsigned char>(rfceEstado.back()))) rfceEstado.pop_back();
+                            std::string lowerRfce = rfceEstado;
+                            std::transform(lowerRfce.begin(), lowerRfce.end(), lowerRfce.begin(), ::tolower);
+                            if (rfceResp.codigo == 1 || lowerRfce == "aceptado" || lowerRfce == "aceptado condicional") {
+                                doc->trackId = doc->securityCode;
+                                doc->state = "AcceptedByDgii";
+                                doc->sentToDgiiAt = sys::utcNowIso();
+                                doc->dgiiResponseXml = "Aceptado por DGII (RecepcionFC - Retransmitido): " + (rfceEstado.empty() ? "Aceptado" : rfceEstado);
+                                scope.docs->update(*doc);
+                                scope.uow->saveChanges();
+                            }
+                        } else {
+                            auto reResp = client->sendEcf(*doc->signedXmlContent, fileName);
+                            if (!reResp.trackId.empty()) {
+                                doc->trackId = reResp.trackId;
+                                doc->state = "Signed";
+                                doc->sentToDgiiAt = sys::utcNowIso();
+                                doc->dgiiResponseXml = "Retransmitido automáticamente tras estado incierto.";
+                                scope.docs->update(*doc);
+                                scope.uow->saveChanges();
+                            }
                         }
                     }
                 }

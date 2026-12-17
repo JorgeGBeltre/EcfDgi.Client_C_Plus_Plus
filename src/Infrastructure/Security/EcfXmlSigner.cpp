@@ -82,6 +82,7 @@ struct CertInfo {
     std::string subject;
     std::string issuer;
     std::string san;
+    std::string thumbprint;
     bool isSelfSigned = false;
     std::chrono::system_clock::time_point notBefore = std::chrono::system_clock::time_point::min();
     std::chrono::system_clock::time_point notAfter = std::chrono::system_clock::time_point::min();
@@ -140,6 +141,17 @@ CertInfo parseCertInfo(const std::vector<unsigned char>& pfx,
                                            X509_get_issuer_name(cert)) == 0);
         info.notBefore = asn1ToTimePoint(X509_get0_notBefore(cert));
         info.notAfter = asn1ToTimePoint(X509_get0_notAfter(cert));
+
+        unsigned char md[EVP_MAX_MD_SIZE];
+        unsigned int mdLen = 0;
+        if (X509_digest(cert, EVP_sha1(), md, &mdLen) == 1 && mdLen > 0) {
+            static const char hex[] = "0123456789ABCDEF";
+            info.thumbprint.reserve(mdLen * 2);
+            for (unsigned int i = 0; i < mdLen; ++i) {
+                info.thumbprint.push_back(hex[md[i] >> 4]);
+                info.thumbprint.push_back(hex[md[i] & 0x0F]);
+            }
+        }
     }
     if (pkey) EVP_PKEY_free(pkey);
     if (cert) X509_free(cert);
@@ -235,8 +247,11 @@ std::vector<unsigned char> generateSelfSignedPfx(const std::string& password) {
 
 EcfXmlSigner::EcfXmlSigner() : EcfXmlSigner("", "") {}
 
-EcfXmlSigner::EcfXmlSigner(const std::vector<unsigned char>& pfxBytes, const std::string& pfxPassword)
+EcfXmlSigner::EcfXmlSigner(const std::vector<unsigned char>& pfxBytes, const std::string& pfxPassword, std::string boundTenantRnc)
     : pfxBytes_(pfxBytes), pfxPassword_(pfxPassword) {
+    for (char c : boundTenantRnc) {
+        if (std::isdigit(static_cast<unsigned char>(c))) boundTenantRnc_.push_back(c);
+    }
     ensureXmlSecInit();
     if (pfxBytes_.empty()) {
         pfxPassword_ = "EcfTestPassword123!";
@@ -249,13 +264,17 @@ EcfXmlSigner::EcfXmlSigner(const std::vector<unsigned char>& pfxBytes, const std
     certSubject_ = info.subject;
     certIssuer_ = info.issuer;
     certSan_ = info.san;
+    certThumbprint_ = info.thumbprint;
     isSelfSigned_ = info.isSelfSigned;
     notBefore_ = info.notBefore;
     notAfter_ = info.notAfter;
 }
 
-EcfXmlSigner::EcfXmlSigner(const std::string& pfxPath, const std::string& pfxPassword)
+EcfXmlSigner::EcfXmlSigner(const std::string& pfxPath, const std::string& pfxPassword, std::string boundTenantRnc)
     : pfxPassword_(pfxPassword) {
+    for (char c : boundTenantRnc) {
+        if (std::isdigit(static_cast<unsigned char>(c))) boundTenantRnc_.push_back(c);
+    }
     ensureXmlSecInit();
 
     bool useSelfSigned = pfxPath.empty();
@@ -280,6 +299,7 @@ EcfXmlSigner::EcfXmlSigner(const std::string& pfxPath, const std::string& pfxPas
     certSubject_ = info.subject;
     certIssuer_ = info.issuer;
     certSan_ = info.san;
+    certThumbprint_ = info.thumbprint;
     isSelfSigned_ = info.isSelfSigned;
     notBefore_ = info.notBefore;
     notAfter_ = info.notAfter;
@@ -293,8 +313,12 @@ bool EcfXmlSigner::validateCertificateSn(const std::string& rncOCedula) const {
         if (std::isdigit(static_cast<unsigned char>(c))) cleanSn.push_back(c);
     }
     if (cleanSn.empty()) return false;
+    if (!boundTenantRnc_.empty() && cleanSn != boundTenantRnc_) return false;
 
-    if (usesFallbackCertificate_ || isSelfSigned_) {
+    if (usesFallbackCertificate_) {
+        return true;
+    }
+    if (isSelfSigned_ && boundTenantRnc_.empty()) {
         return true;
     }
 
@@ -344,7 +368,7 @@ bool EcfXmlSigner::validateCertificateSn(const std::string& rncOCedula) const {
         }
 
         static const std::regex kPersonalCedulaRegex(R"((?:IDCDO|SERIALNUMBER|2\.5\.4\.5|CEDULA)[-:\s=]?(\d{11})(?!\d))");
-        if (!hasExplicitOtherCorporateRnc && std::regex_search(subjectUpper, kPersonalCedulaRegex)) {
+        if (!boundTenantRnc_.empty() && !hasExplicitOtherCorporateRnc && std::regex_search(subjectUpper, kPersonalCedulaRegex)) {
             return true;
         }
     }

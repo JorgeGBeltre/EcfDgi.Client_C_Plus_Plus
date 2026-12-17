@@ -7,7 +7,9 @@
 #include <unordered_map>
 #include <spdlog/spdlog.h>
 
+#include "Application/Ecf/CanonicalXmlBuilder.h"
 #include "Infrastructure/EcfClient.h"
+#include "Infrastructure/Security/EcfSecurityUtils.h"
 #include "Shared/Common/Sys.h"
 
 namespace ecf::app {
@@ -37,7 +39,7 @@ int EcfStatusReconciler::reconcile() {
 
     std::vector<domain::EcfDocument> due;
     try {
-        due = docsRepo_->getDueForStatusCheck(minAgeIso, pollDueIso, 100);
+        due = docsRepo_->getDueForStatusCheck(minAgeIso, pollDueIso, 150);
     } catch (const std::exception& ex) {
         spdlog::error("[EcfStatusReconciler] Error fetching due documents: {}", ex.what());
         return 0;
@@ -84,25 +86,34 @@ int EcfStatusReconciler::reconcile() {
             }
         }
 
-        std::string cacheKey = doc.rncEmisor + "_" + std::to_string(static_cast<int>(envToUse));
+        std::string cacheKey = doc.rncEmisor + "_" + doc.tenantId + "_" + std::to_string(static_cast<int>(envToUse));
         auto clientToUse = ecfClient_;
+        std::shared_ptr<domain::IEcfXmlSigner> dynamicSigner;
+        if (signerResolver_ && !doc.rncEmisor.empty()) {
+            try {
+                dynamicSigner = signerResolver_->resolveTenantSignerOnly(doc.rncEmisor, doc.tenantId);
+                if (!dynamicSigner) {
+                    dynamicSigner = signerResolver_->resolveSigner(doc.rncEmisor);
+                }
+            } catch (const std::exception& ex) {
+                spdlog::warn("[EcfStatusReconciler] No se pudo resolver signer para {} ({}): {}", doc.rncEmisor, doc.tenantId, ex.what());
+                continue;
+            }
+        }
         auto cachedIt = clientCache.find(cacheKey);
         if (cachedIt != clientCache.end()) {
             clientToUse = cachedIt->second;
-        } else if (signerResolver_ && !doc.rncEmisor.empty()) {
+        } else if (dynamicSigner && !doc.rncEmisor.empty()) {
             try {
-                auto dynamicSigner = signerResolver_->resolveSigner(doc.rncEmisor);
-                if (dynamicSigner) {
-                    domain::EcfClientOptions clientOpts;
-                    clientOpts.rncEmisor = doc.rncEmisor;
-                    clientOpts.environment = envToUse;
-                    clientOpts.mode = domain::IntegrationMode::DgiiDirect;
-                    clientOpts.validateSchemasLocal = false;
-                    clientToUse = std::make_shared<infra::EcfClient>(clientOpts, nullptr, cacheService_, nullptr, dynamicSigner);
-                    clientCache[cacheKey] = clientToUse;
-                }
+                domain::EcfClientOptions clientOpts;
+                clientOpts.rncEmisor = doc.rncEmisor;
+                clientOpts.environment = envToUse;
+                clientOpts.mode = domain::IntegrationMode::DgiiDirect;
+                clientOpts.validateSchemasLocal = false;
+                clientToUse = std::make_shared<infra::EcfClient>(clientOpts, nullptr, cacheService_, nullptr, dynamicSigner);
+                clientCache[cacheKey] = clientToUse;
             } catch (const std::exception& ex) {
-                spdlog::debug("[EcfStatusReconciler] No se pudo resolver signer dinámico para {}: {}", doc.rncEmisor, ex.what());
+                spdlog::debug("[EcfStatusReconciler] No se pudo construir cliente para {}: {}", doc.rncEmisor, ex.what());
             }
         }
 
@@ -173,16 +184,46 @@ int EcfStatusReconciler::reconcile() {
                    (lowerEstado == "no encontrado") &&
                    doc.signedXmlContent.has_value() && !doc.signedXmlContent->empty()) {
             try {
+                if (dynamicSigner && !dynamicSigner->usesFallbackCertificate() &&
+                    !dynamicSigner->thumbprint().empty() &&
+                    infra::EcfSecurityUtils::hasMismatchedEmbeddedCertificate(*doc.signedXmlContent, dynamicSigner->thumbprint())) {
+                    std::string unsignedEcf = infra::EcfSecurityUtils::stripXmlSignature(*doc.signedXmlContent);
+                    std::string reSignedEcf = dynamicSigner->signXml(unsignedEcf, doc.rncEmisor);
+                    doc.signedXmlContent = reSignedEcf;
+                    doc.securityCode = infra::EcfSecurityUtils::calcularCodigoSeguridad(reSignedEcf);
+                }
+
+                bool isRfce = (doc.eNcf.rfind("E32", 0) == 0 || doc.eNcf.rfind("e32", 0) == 0) && doc.totalAmount < 250000.0;
                 std::string fileName = doc.rncEmisor + doc.eNcf + ".xml";
-                auto reResp = clientToUse->sendEcf(*doc.signedXmlContent, fileName);
-                if (!reResp.trackId.empty()) {
-                    doc.trackId = reResp.trackId;
-                    doc.state = "Signed";
-                    doc.sentToDgiiAt = nowIso;
-                    doc.dgiiResponseXml = "Retransmitido automáticamente tras estado incierto.";
-                } else if (reResp.error.has_value() && !reResp.error->empty()) {
-                    doc.state = "RejectedByDgii";
-                    doc.dgiiResponseXml = *reResp.error;
+                if (isRfce && dynamicSigner && !dynamicSigner->usesFallbackCertificate()) {
+                    std::string rfceXml = app::buildRfceXml(doc, nullptr, "");
+                    std::string signedRfce = dynamicSigner->signXml(rfceXml, doc.rncEmisor);
+                    auto rfceResp = clientToUse->sendRfce(signedRfce, fileName);
+                    std::string rfceEstado = rfceResp.estado;
+                    while (!rfceEstado.empty() && std::isspace(static_cast<unsigned char>(rfceEstado.front()))) rfceEstado.erase(rfceEstado.begin());
+                    while (!rfceEstado.empty() && std::isspace(static_cast<unsigned char>(rfceEstado.back()))) rfceEstado.pop_back();
+                    std::string lowerRfce = rfceEstado;
+                    std::transform(lowerRfce.begin(), lowerRfce.end(), lowerRfce.begin(), ::tolower);
+                    if (rfceResp.codigo == 1 || lowerRfce == "aceptado" || lowerRfce == "aceptado condicional") {
+                        doc.trackId = doc.securityCode;
+                        doc.state = "AcceptedByDgii";
+                        doc.sentToDgiiAt = nowIso;
+                        doc.dgiiResponseXml = "Aceptado por DGII (RecepcionFC - Retransmitido): " + (rfceEstado.empty() ? "Aceptado" : rfceEstado);
+                    } else if (!rfceEstado.empty() || !rfceResp.mensajes.empty()) {
+                        doc.state = "RejectedByDgii";
+                        doc.dgiiResponseXml = !rfceEstado.empty() ? rfceEstado : "Rechazado por RecepcionFC";
+                    }
+                } else {
+                    auto reResp = clientToUse->sendEcf(*doc.signedXmlContent, fileName);
+                    if (!reResp.trackId.empty()) {
+                        doc.trackId = reResp.trackId;
+                        doc.state = "Signed";
+                        doc.sentToDgiiAt = nowIso;
+                        doc.dgiiResponseXml = "Retransmitido automáticamente tras estado incierto.";
+                    } else if (reResp.error.has_value() && !reResp.error->empty()) {
+                        doc.state = "RejectedByDgii";
+                        doc.dgiiResponseXml = *reResp.error;
+                    }
                 }
             } catch (...) {}
         }

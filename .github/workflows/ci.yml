@@ -196,20 +196,15 @@ jobs:
           redis_pass = clean(parsed.get('REDIS_PASSWORD'))
           jwt_secret = clean(parsed.get('JWT_SECRET'))
           worker_key_id = clean(parsed.get('WORKER_KEY_ID') or parsed.get('WorkerKeyId'), 'saas-ecf-backend-worker')
-          worker_secret = clean(parsed.get('WORKER_SECRET_KEY') or parsed.get('WorkerSecretKey')) or jwt_secret
-          cert_enc_key = clean(parsed.get('CERT_ENCRYPTION_KEY') or parsed.get('Security__CertificateEncryptionKey')) or jwt_secret
+          worker_secret = clean(parsed.get('WORKER_SECRET_KEY') or parsed.get('WorkerSecretKey'))
+          storage_enc_key = clean(parsed.get('STORAGE_ENCRYPTION_KEY') or parsed.get('CERT_ENCRYPTION_KEY') or parsed.get('Security__CertificateEncryptionKey'))
 
           dgii_env = f"""ASPNETCORE_ENVIRONMENT=Production
-          ConnectionStrings__DefaultConnection=Host=ecf-postgres-db;Port=5432;Database={db_name};Username={db_user};Password={db_pass}
+          ConnectionStrings__DefaultConnection=Host=saas-ecf-postgres-db;Port=5432;Database={db_name};Username={db_user};Password={db_pass}
           ConnectionStrings__Redis=saas-ecf-redis-db:6379,password={redis_pass}
           REDIS_PASSWORD={redis_pass}
           WorkerKeyId={worker_key_id}
           WORKER_KEY_ID={worker_key_id}
-          WorkerSecretKey={worker_secret}
-          WORKER_SECRET_KEY={worker_secret}
-          JwtSettings__Secret={jwt_secret}
-          JWT_SECRET={jwt_secret}
-          CERT_ENCRYPTION_KEY={cert_enc_key}
           ECF_XSD_DIR=/app/Documentación Técnica (XSD)
           EcfClientOptions__XsdDirectoryPath=/app/Documentación Técnica (XSD)
           EcfClientOptions__ValidateSchemasLocal=true
@@ -236,6 +231,9 @@ jobs:
         uses: appleboy/ssh-action@v1.2.0
         env:
           REDIS_PASSWORD: ${{ env.REDIS_PASSWORD || secrets.REDIS_PASSWORD }}
+          SEED_JWT_SECRET: ${{ env.JWT_SECRET }}
+          SEED_WORKER_SECRET: ${{ env.WORKER_SECRET_KEY }}
+          SEED_STORAGE_KEY: ${{ env.STORAGE_ENCRYPTION_KEY || env.CERT_ENCRYPTION_KEY }}
           TRAEFIK_HOST: ${{ vars.TRAEFIK_HOST || secrets.TRAEFIK_HOST || env.TRAEFIK_HOST }}
         with:
           host: ${{ env.HOSTINGER_SERVER || secrets.HOSTINGER_SERVER }}
@@ -243,15 +241,107 @@ jobs:
           key: ${{ env.HOSTINGER_SSH_KEY || secrets.HOSTINGER_SSH_KEY }}
           password: ${{ env.HOSTINGER_PASSWORD || secrets.HOSTINGER_PASSWORD }}
           port: ${{ env.HOSTINGER_SSH_PORT || secrets.HOSTINGER_SSH_PORT || 22 }}
-          envs: REDIS_PASSWORD,TRAEFIK_HOST
+          envs: REDIS_PASSWORD,SEED_JWT_SECRET,SEED_WORKER_SECRET,SEED_STORAGE_KEY,TRAEFIK_HOST
           script: |
             set -e
             CONTAINER_NAME="saas-ecf-dgii-api"
             REPO_OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
             IMAGE_NAME="ghcr.io/${REPO_OWNER}/saas-ecf-dgii-api:latest"
             DEPLOY_DIR="/var/www/saas-ecf-dgii"
+            VAULT_DIR="/var/www/.saas-ecf-secrets"
 
             mkdir -p "$DEPLOY_DIR/certificates"
+            mkdir -p "$VAULT_DIR"
+            chmod 710 "$VAULT_DIR"
+
+            read_env_key() {
+              local file="$1"
+              local key="$2"
+              if [ -f "$file" ]; then
+                grep -E "^${key}=" "$file" | head -n 1 | cut -d '=' -f2- | tr -d '\r' || true
+              fi
+            }
+
+            if [ ! -s "$VAULT_DIR/storage_encryption_previous_key" ]; then
+              LEGACY_KEY=$(read_env_key "/var/www/saas-ecf-backend/.env" "CERT_ENCRYPTION_KEY")
+              if [ -z "$LEGACY_KEY" ]; then
+                LEGACY_KEY=$(read_env_key "/var/www/saas-ecf-backend/.env" "Security__CertificateEncryptionKey")
+              fi
+              if [ -z "$LEGACY_KEY" ]; then
+                LEGACY_KEY=$(read_env_key "$DEPLOY_DIR/.env" "CERT_ENCRYPTION_KEY")
+              fi
+              if [ -z "$LEGACY_KEY" ]; then
+                LEGACY_KEY="${SEED_STORAGE_KEY:-${SEED_JWT_SECRET}}"
+              fi
+              if [ -n "$LEGACY_KEY" ]; then
+                printf '%s' "$LEGACY_KEY" > "$VAULT_DIR/storage_encryption_previous_key"
+                chmod 600 "$VAULT_DIR/storage_encryption_previous_key"
+              fi
+            fi
+
+            if [ ! -s "$VAULT_DIR/api_jwt_secret" ]; then
+              EXISTING_API_JWT=$(read_env_key "/var/www/saas-ecf-backend/.env" "Jwt__SecretKey")
+              if [ -z "$EXISTING_API_JWT" ] || [ "${#EXISTING_API_JWT}" -lt 32 ]; then
+                EXISTING_API_JWT="${SEED_JWT_SECRET}"
+              fi
+              if [ -z "$EXISTING_API_JWT" ] || [ "${#EXISTING_API_JWT}" -lt 32 ]; then
+                EXISTING_API_JWT=$(openssl rand -hex 32)
+              fi
+              printf '%s' "$EXISTING_API_JWT" > "$VAULT_DIR/api_jwt_secret"
+              chmod 600 "$VAULT_DIR/api_jwt_secret"
+            fi
+            VAULT_API_JWT=$(cat "$VAULT_DIR/api_jwt_secret")
+
+            if [ ! -s "$VAULT_DIR/dgii_jwt_secret" ]; then
+              NEW_DGII_JWT=$(openssl rand -hex 32)
+              printf '%s' "$NEW_DGII_JWT" > "$VAULT_DIR/dgii_jwt_secret"
+              chmod 600 "$VAULT_DIR/dgii_jwt_secret"
+            fi
+            VAULT_DGII_JWT=$(cat "$VAULT_DIR/dgii_jwt_secret")
+
+            if [ ! -s "$VAULT_DIR/worker_secret_key" ]; then
+              CANDIDATE_WORKER="${SEED_WORKER_SECRET}"
+              if [ -z "$CANDIDATE_WORKER" ] || [ "${#CANDIDATE_WORKER}" -lt 32 ] || [ "$CANDIDATE_WORKER" = "$VAULT_API_JWT" ] || [ "$CANDIDATE_WORKER" = "$VAULT_DGII_JWT" ]; then
+                CANDIDATE_WORKER=$(openssl rand -hex 32)
+              fi
+              printf '%s' "$CANDIDATE_WORKER" > "$VAULT_DIR/worker_secret_key"
+              chmod 600 "$VAULT_DIR/worker_secret_key"
+            fi
+            VAULT_WORKER_SECRET=$(cat "$VAULT_DIR/worker_secret_key")
+
+            if [ ! -s "$VAULT_DIR/storage_encryption_key" ]; then
+              CANDIDATE_STORAGE="${SEED_STORAGE_KEY}"
+              if [ -z "$CANDIDATE_STORAGE" ] || [ "${#CANDIDATE_STORAGE}" -lt 32 ] || [ "$CANDIDATE_STORAGE" = "$VAULT_API_JWT" ] || [ "$CANDIDATE_STORAGE" = "$VAULT_DGII_JWT" ] || [ "$CANDIDATE_STORAGE" = "$VAULT_WORKER_SECRET" ]; then
+                CANDIDATE_STORAGE=$(openssl rand -hex 32)
+              fi
+              printf '%s' "$CANDIDATE_STORAGE" > "$VAULT_DIR/storage_encryption_key"
+              chmod 600 "$VAULT_DIR/storage_encryption_key"
+            fi
+            VAULT_STORAGE_KEY=$(cat "$VAULT_DIR/storage_encryption_key")
+            VAULT_STORAGE_PREV=""
+            if [ -s "$VAULT_DIR/storage_encryption_previous_key" ]; then
+              VAULT_STORAGE_PREV=$(cat "$VAULT_DIR/storage_encryption_previous_key")
+            fi
+
+            if [ ! -s "$VAULT_DIR/redis_password" ]; then
+              CANDIDATE_REDIS="${REDIS_PASSWORD}"
+              if [ -z "$CANDIDATE_REDIS" ]; then
+                CANDIDATE_REDIS=$(read_env_key "$DEPLOY_DIR/.env" "REDIS_PASSWORD")
+              fi
+              if [ -z "$CANDIDATE_REDIS" ]; then
+                CANDIDATE_REDIS=$(openssl rand -hex 32)
+              fi
+              printf '%s' "$CANDIDATE_REDIS" > "$VAULT_DIR/redis_password"
+              chmod 600 "$VAULT_DIR/redis_password"
+            fi
+            VAULT_REDIS_PASS=$(cat "$VAULT_DIR/redis_password")
+
+            REDIS_GID=$(docker run --rm redis:7-alpine id -g redis 2>/dev/null | tr -d '\r\n' || echo "1000")
+            chown "0:${REDIS_GID}" "$VAULT_DIR"
+            chmod 710 "$VAULT_DIR"
+            printf 'requirepass "%s"\n' "$VAULT_REDIS_PASS" > "$VAULT_DIR/redis.conf"
+            chown "0:${REDIS_GID}" "$VAULT_DIR/redis.conf"
+            chmod 640 "$VAULT_DIR/redis.conf"
 
             if [ -z "${TRAEFIK_HOST}" ] && [ -f "$DEPLOY_DIR/.env" ]; then
               TRAEFIK_HOST=$(grep -E '^TRAEFIK_HOST=' "$DEPLOY_DIR/.env" | head -n 1 | cut -d '=' -f2- || true)
@@ -275,19 +365,28 @@ jobs:
             docker exec "$PG_CONTAINER" psql -U ecf_user -d postgres -c "CREATE DATABASE saas_ecf_db OWNER ecf_user;"
 
             echo "Asegurando contenedor dedicado saas-ecf-redis-db..."
+            NEED_REDIS_RECREATE=0
             if ! docker ps -q -f "name=^/saas-ecf-redis-db$" | grep -q .; then
+              NEED_REDIS_RECREATE=1
+            else
+              REDIS_MOUNT=$(docker inspect saas-ecf-redis-db --format '{{json .Mounts}}' 2>/dev/null || true)
+              if ! echo "$REDIS_MOUNT" | grep -q ".saas-ecf-secrets/redis.conf"; then
+                NEED_REDIS_RECREATE=1
+              elif ! docker exec -e REDISCLI_AUTH="$VAULT_REDIS_PASS" saas-ecf-redis-db redis-cli ping 2>/dev/null | grep -q PONG; then
+                NEED_REDIS_RECREATE=1
+              fi
+            fi
+            if [ "$NEED_REDIS_RECREATE" = "1" ]; then
               docker stop saas-ecf-redis-db 2>/dev/null || true
               docker rm saas-ecf-redis-db 2>/dev/null || true
-              if [ -z "$REDIS_PASSWORD" ]; then
-                echo "ERROR: REDIS_PASSWORD no está definida en el entorno"
-                exit 1
-              fi
               docker run -d \
                 --name saas-ecf-redis-db \
                 --network netbird \
                 -p 127.0.0.1:6380:6379 \
+                -v "$VAULT_DIR/redis.conf:/usr/local/etc/redis/redis.conf:ro" \
+                -v saas_ecf_redis_data:/data \
                 --restart unless-stopped \
-                redis:7-alpine redis-server --requirepass "$REDIS_PASSWORD"
+                redis:7-alpine redis-server /usr/local/etc/redis/redis.conf
             fi
 
             echo "Autenticando en GHCR..."
@@ -300,6 +399,23 @@ jobs:
             if [ -n "${{ env.DGII_ENV_BASE64 }}" ]; then
               echo "${{ env.DGII_ENV_BASE64 }}" | base64 -d > "$DEPLOY_DIR/.env"
             fi
+            sed -i '/^REDIS_PASSWORD=/d;/^ConnectionStrings__Redis=/d;/^WorkerSecretKey=/d;/^WORKER_SECRET_KEY=/d;/^JwtSettings__Secret=/d;/^JWT_SECRET=/d;/^CERT_ENCRYPTION_KEY=/d;/^STORAGE_ENCRYPTION_KEY=/d;/^STORAGE_ENCRYPTION_PREVIOUS_KEY=/d;/^TRAEFIK_HOST=/d' "$DEPLOY_DIR/.env"
+            {
+              printf 'ConnectionStrings__Redis=saas-ecf-redis-db:6379,password=%s\n' "$VAULT_REDIS_PASS"
+              printf 'REDIS_PASSWORD=%s\n' "$VAULT_REDIS_PASS"
+              printf 'JwtSettings__Secret=%s\n' "$VAULT_DGII_JWT"
+              printf 'JWT_SECRET=%s\n' "$VAULT_DGII_JWT"
+              printf 'WorkerSecretKey=%s\n' "$VAULT_WORKER_SECRET"
+              printf 'WORKER_SECRET_KEY=%s\n' "$VAULT_WORKER_SECRET"
+              printf 'STORAGE_ENCRYPTION_KEY=%s\n' "$VAULT_STORAGE_KEY"
+              printf 'CERT_ENCRYPTION_KEY=%s\n' "$VAULT_STORAGE_KEY"
+              if [ -n "$VAULT_STORAGE_PREV" ]; then
+                printf 'STORAGE_ENCRYPTION_PREVIOUS_KEY=%s\n' "$VAULT_STORAGE_PREV"
+              fi
+              if [ -n "$TRAEFIK_HOST" ]; then
+                printf 'TRAEFIK_HOST=%s\n' "$TRAEFIK_HOST"
+              fi
+            } >> "$DEPLOY_DIR/.env"
             chmod 600 "$DEPLOY_DIR/.env"
 
             if docker ps -q -f "name=^/saas-ecf-postgres-db$" | grep -q .; then

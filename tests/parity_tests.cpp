@@ -9,6 +9,7 @@
 #include "Domain/Entities/EcfClientOptions.h"
 #include "Infrastructure/Security/EcfSecurityUtils.h"
 #include "Infrastructure/Security/EcfXmlSigner.h"
+#include "Infrastructure/Security/TenantSignerResolver.h"
 #include "Infrastructure/Dgii/EcfEnvironmentConfig.h"
 #include "Domain/Enums/AmbienteEnum.h"
 #include "Infrastructure/Dgii/DgiiDirectTransport.h"
@@ -677,6 +678,177 @@ int main() {
         dtoHealed.references.indicadorNotaCredito = 0;
         CHECK(!app::isDuplicateRule156RejectedRetry(dtoHealed, "[Rechazado] [156] IndicadorNotaCredito invalido", prevRejectedXml),
               "Rule 156: healed FechaNcfModificado/IndicadorNotaCredito allows retry with fresh sequence");
+    }
+
+    {
+        std::string rfceUrl = infra::DgiiDirectTransport::buildConsultarRfceUrl(
+            "https://fc.dgii.gov.do/ecf", "101000001", "E320000000001", "Ab+1/=");
+        CHECK(rfceUrl.find("Cod_Seguridad_eCF=Ab%2B1%2F%3D") != std::string::npos,
+              "DGII URL encoding: consultarRfce encodes Base64 + / = in CodigoSeguridad");
+
+        domain::ConsultaEstadoRequest estReq;
+        estReq.rncEmisor = "101000001";
+        estReq.eNcf = "E310000000001";
+        estReq.rncComprador = std::string("130000002");
+        estReq.codigoSeguridad = std::string("Xy+9zA");
+        std::string estUrl = infra::DgiiDirectTransport::buildConsultarEstadoUrl(
+            "https://ecf.dgii.gov.do/ecf", estReq);
+        CHECK(estUrl.find("codigoseguridad=Xy%2B9zA") != std::string::npos,
+              "DGII URL encoding: consultarEstado encodes Base64 + in CodigoSeguridad");
+
+        std::string resUrl = infra::DgiiDirectTransport::buildConsultarResultadoUrl(
+            "https://ecf.dgii.gov.do/ecf", "trk+123&x=1");
+        CHECK(resUrl.find("trackid=trk%2B123%26x%3D1") != std::string::npos,
+              "DGII URL encoding: consultarResultado encodes trackId query parameter");
+    }
+
+    {
+        const std::string primaryKey = "PrimaryStorageKey_32BytesMinimum_A1!";
+        const std::string previousKey = "PreviousStorageKey_32BytesMinimum_B2!";
+        const std::string wrongKey = "WrongStorageKey_32BytesMinimum_C3!!!";
+
+        std::string encV4 = infra::TenantSignerResolver::encryptPasswordV4(
+            "CertP@ssw0rd!2026", primaryKey, "tenant-demo-01");
+        CHECK(encV4.rfind("enc:v4:", 0) == 0,
+              "Crypto v4: encryptPasswordV4 produces enc:v4: envelope");
+
+        std::string decPrimary = infra::TenantSignerResolver::decryptPasswordStrict(
+            encV4, primaryKey, "", "tenant-demo-01");
+        CHECK(decPrimary == "CertP@ssw0rd!2026",
+              "Crypto v4: decryptPasswordStrict round-trips enc:v4: with matching tenant AAD");
+
+        bool wrongTenantRejected = false;
+        try {
+            (void)infra::TenantSignerResolver::decryptPasswordStrict(
+                encV4, primaryKey, "", "tenant-other-02");
+        } catch (const std::exception&) {
+            wrongTenantRejected = true;
+        }
+        CHECK(wrongTenantRejected,
+              "Crypto v4: cross-tenant AAD mismatch fails closed");
+
+        std::string encPrev = infra::TenantSignerResolver::encryptPasswordV4(
+            "RotatedCertSecret!", previousKey, "tenant-demo-01");
+        std::string decRotated = infra::TenantSignerResolver::decryptPasswordStrict(
+            encPrev, primaryKey, previousKey, "tenant-demo-01");
+        CHECK(decRotated == "RotatedCertSecret!",
+              "Crypto v4: decryptPasswordStrict falls back to STORAGE_ENCRYPTION_PREVIOUS_KEY during rotation");
+
+        bool unprefixedRejected = false;
+        try {
+            (void)infra::TenantSignerResolver::decryptPasswordStrict(
+                "PlainTextLegacySecret", primaryKey, previousKey, "tenant-demo-01");
+        } catch (const std::exception&) {
+            unprefixedRejected = true;
+        }
+        CHECK(unprefixedRejected,
+              "Crypto v4: unprefixed plaintext fails closed in decryptPasswordStrict");
+
+        bool wrongKeyRejected = false;
+        try {
+            (void)infra::TenantSignerResolver::decryptPasswordStrict(
+                encV4, wrongKey, "", "tenant-demo-01");
+        } catch (const std::exception&) {
+            wrongKeyRejected = true;
+        }
+        CHECK(wrongKeyRejected,
+              "Crypto v4: wrong key fails closed with exception");
+    }
+
+    {
+        bool sameJwtWorkerRejected = false;
+        try {
+            infra::EcfSecurityUtils::validateDistinctProductionSecrets(
+                "SharedSecret_AtLeast32Bytes_1234567890!",
+                "SharedSecret_AtLeast32Bytes_1234567890!",
+                "DistinctStorageSecret_AtLeast32Bytes_99!");
+        } catch (const std::exception&) {
+            sameJwtWorkerRejected = true;
+        }
+        CHECK(sameJwtWorkerRejected,
+              "3-key separation: identical JWT and Worker secrets rejected in Production");
+
+        bool sameJwtStorageRejected = false;
+        try {
+            infra::EcfSecurityUtils::validateDistinctProductionSecrets(
+                "SharedSecret_AtLeast32Bytes_1234567890!",
+                "DistinctWorkerSecret_AtLeast32Bytes_88!!",
+                "SharedSecret_AtLeast32Bytes_1234567890!");
+        } catch (const std::exception&) {
+            sameJwtStorageRejected = true;
+        }
+        CHECK(sameJwtStorageRejected,
+              "3-key separation: identical JWT and Storage secrets rejected in Production");
+
+        bool validThreeKeysAccepted = true;
+        try {
+            infra::EcfSecurityUtils::validateDistinctProductionSecrets(
+                "DistinctJwtSecret_AtLeast32Bytes_111111!",
+                "DistinctWorkerSecret_AtLeast32Bytes_222!",
+                "DistinctStorageSecret_AtLeast32Bytes_33!");
+        } catch (...) {
+            validThreeKeysAccepted = false;
+        }
+        CHECK(validThreeKeysAccepted,
+              "3-key separation: 3 distinct >=32-byte secrets pass validation");
+    }
+
+    {
+        infra::EcfXmlSigner signerA;
+        infra::EcfXmlSigner signerB;
+        std::string unsignedEcf =
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+            "<ECF><Encabezado><IdDoc><TipoeCF>32</TipoeCF><eNCF>E320000000055</eNCF></IdDoc></Encabezado></ECF>";
+        std::string signedWithA = signerA.signXml(unsignedEcf, "101000001");
+        std::string tpA = infra::EcfSecurityUtils::extractEmbeddedCertThumbprint(signedWithA);
+        CHECK(tpA.size() == 40,
+              "Cert binding: extractEmbeddedCertThumbprint returns 40-char SHA-1 hex thumbprint");
+        CHECK(!infra::EcfSecurityUtils::hasMismatchedEmbeddedCertificate(signedWithA, tpA),
+              "Cert binding: matching thumbprint is not flagged as mismatched");
+        CHECK(infra::EcfSecurityUtils::hasMismatchedEmbeddedCertificate(signedWithA, "0000000000000000000000000000000000000000"),
+              "Cert binding: fallback/mismatched thumbprint is detected for re-signing");
+
+        std::string stripped = infra::EcfSecurityUtils::stripXmlSignature(signedWithA);
+        CHECK(stripped.find("Signature") == std::string::npos,
+              "Re-signing: stripXmlSignature removes enveloped Signature element");
+        std::string reSignedWithB = signerB.signXml(stripped, "101000001");
+        std::string subjOut, errOut;
+        CHECK(infra::EcfXmlSigner::verifyEnvelopedXmlSignature(reSignedWithB, {"ECF"}, subjOut, errOut),
+              "Re-signing: stripped XML re-signed with official signer passes XMLDSig verification");
+
+        std::string rfceUnsigned =
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+            "<RFCE><Encabezado><CodigoSeguridadeCF>OLD123</CodigoSeguridadeCF></Encabezado></RFCE>";
+        std::string rfceUpdated = infra::EcfSecurityUtils::updateRfceSecurityCode(rfceUnsigned, "NEW+99");
+        CHECK(rfceUpdated.find("<CodigoSeguridadeCF>NEW+99</CodigoSeguridadeCF>") != std::string::npos,
+              "Re-signing: updateRfceSecurityCode updates CodigoSeguridadeCF cleanly");
+    }
+
+    {
+        auto fixedUtc = sys::parseIsoUtc("2026-12-17T02:30:00Z");
+        std::string domIso = infra::EcfSecurityUtils::formatDominicanIsoOffset(fixedUtc);
+        CHECK(domIso == "2026-12-16T22:30:00-04:00",
+              "Dominican AST: 02:30Z formats as previous evening 22:30:00-04:00");
+
+        auto t0 = std::chrono::steady_clock::now();
+        bool all30Allowed = true;
+        for (int i = 0; i < 30; ++i) {
+            if (!infra::EcfSecurityUtils::checkPerIpRateLimit("test-fe-bucket", "203.0.113.50", 30, std::chrono::seconds(60), t0)) {
+                all30Allowed = false;
+            }
+        }
+        CHECK(all30Allowed, "Rate limiter: first 30 requests within 60s window are allowed");
+        CHECK(!infra::EcfSecurityUtils::checkPerIpRateLimit("test-fe-bucket", "203.0.113.50", 30, std::chrono::seconds(60), t0),
+              "Rate limiter: 31st request within 60s window is blocked");
+        CHECK(infra::EcfSecurityUtils::checkPerIpRateLimit("test-fe-bucket", "203.0.113.51", 30, std::chrono::seconds(60), t0),
+              "Rate limiter: distinct client IP is unaffected");
+        CHECK(infra::EcfSecurityUtils::checkPerIpRateLimit("test-fe-bucket", "203.0.113.50", 30, std::chrono::seconds(60), t0 + std::chrono::seconds(61)),
+              "Rate limiter: window resets cleanly after 61s");
+
+        CHECK(infra::EcfSecurityUtils::isWorkerRncListedInCsv("101000001, 130-000-002", "130000002"),
+              "Worker RNC policy: normalized 9-digit RNC matches CSV allowlist");
+        CHECK(!infra::EcfSecurityUtils::isWorkerRncListedInCsv("101000001,130000002", "999999999"),
+              "Worker RNC policy: unlisted RNC is rejected when allowlist is explicit");
     }
 
     std::printf("\nTotal failures: %d\n", failures);
